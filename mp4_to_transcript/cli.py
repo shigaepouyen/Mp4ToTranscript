@@ -66,7 +66,7 @@ DISFLUENCY_RE = re.compile(
 WORD_REPETITION_RE = re.compile(r"\b(\w{3,})\s+\1\b", re.IGNORECASE)
 SPACE_BEFORE_PUNCTUATION_RE = re.compile(r"\s+([,;:.!?])")
 MISSING_SPACE_AFTER_PUNCTUATION_RE = re.compile(r"([,;:.!?])(?=[^\s,;:.!?])")
-SPEAKER_TOKEN_RE = re.compile(r"(?i)^(?:speaker|spk|intervenant)[ _-]?0*(\d+)$")
+SPEAKER_TOKEN_RE = re.compile(r"(?i)^(speaker|spk|intervenant)[ _-]?0*(\d+)$")
 MACOS_MALLOC_ENV_VARS = (
     "MallocStackLogging",
     "MallocStackLoggingNoCompact",
@@ -259,7 +259,12 @@ def normalize_speaker_label(raw_label: object) -> str | None:
 
     match = SPEAKER_TOKEN_RE.match(label)
     if match:
-        return f"Intervenant {int(match.group(1)) + 1}"
+        number = int(match.group(2))
+        # pyannote numérote à partir de 0 (SPEAKER_00) ; « Intervenant N » est
+        # déjà numéroté à partir de 1 et ne doit pas être décalé une seconde fois.
+        if match.group(1).lower() != "intervenant":
+            number += 1
+        return f"Intervenant {number}"
 
     return label.replace("_", " ")
 
@@ -379,30 +384,113 @@ def compute_segment_overlap(start_a: float, end_a: float, start_b: float, end_b:
     return max(0.0, min(end_a, end_b) - max(start_a, start_b))
 
 
+def find_dominant_speaker(start: float, end: float, speaker_spans: Sequence[dict[str, Any]]) -> str | None:
+    best_speaker: str | None = None
+    best_overlap = 0.0
+    for span in speaker_spans:
+        overlap = compute_segment_overlap(start, end, float(span["start"]), float(span["end"]))
+        if overlap > best_overlap:
+            best_overlap = overlap
+            best_speaker = span["speaker"]
+    return best_speaker
+
+
+def extract_timed_words(segment: dict[str, Any]) -> list[dict[str, Any]]:
+    words: list[dict[str, Any]] = []
+    for raw_word in segment.get("words") or []:
+        if not isinstance(raw_word, dict):
+            return []
+        text = str(raw_word.get("word", ""))
+        if not text.strip():
+            continue
+        try:
+            start = float(raw_word["start"])
+            end = float(raw_word["end"])
+        except (KeyError, TypeError, ValueError):
+            return []
+        words.append({**raw_word, "word": text, "start": start, "end": max(start, end)})
+    return words
+
+
+def split_segment_by_word_speakers(
+    segment: dict[str, Any],
+    words: Sequence[dict[str, Any]],
+    speaker_spans: Sequence[dict[str, Any]],
+    fallback_speaker: str | None,
+) -> list[dict[str, Any]]:
+    word_speakers = [find_dominant_speaker(word["start"], word["end"], speaker_spans) for word in words]
+
+    # Un mot tombé entre deux tours de parole prend le locuteur de son voisin,
+    # pour éviter qu'une imprécision d'horodatage ne crée un faux changement.
+    previous: str | None = None
+    for index, speaker in enumerate(word_speakers):
+        if speaker is None:
+            word_speakers[index] = previous
+        else:
+            previous = speaker
+    following: str | None = None
+    for index in range(len(word_speakers) - 1, -1, -1):
+        if word_speakers[index] is None:
+            word_speakers[index] = following
+        else:
+            following = word_speakers[index]
+
+    runs: list[tuple[str | None, list[dict[str, Any]]]] = []
+    for word, speaker in zip(words, word_speakers):
+        speaker = speaker or fallback_speaker
+        if runs and runs[-1][0] == speaker:
+            runs[-1][1].append(word)
+        else:
+            runs.append((speaker, [word]))
+
+    if len(runs) == 1:
+        single = dict(segment)
+        if runs[0][0]:
+            single["speaker"] = runs[0][0]
+        return [single]
+
+    pieces: list[dict[str, Any]] = []
+    for speaker, run_words in runs:
+        piece = {key: value for key, value in segment.items() if key not in {"tokens", "id"}}
+        piece["start"] = run_words[0]["start"]
+        piece["end"] = run_words[-1]["end"]
+        piece["text"] = "".join(word["word"] for word in run_words).strip()
+        piece["words"] = list(run_words)
+        if speaker:
+            piece["speaker"] = speaker
+        else:
+            piece.pop("speaker", None)
+        pieces.append(piece)
+    return pieces
+
+
 def assign_speakers_to_segments(
     segments: Sequence[dict[str, Any]],
     speaker_spans: Sequence[dict[str, Any]],
 ) -> list[dict[str, Any]]:
+    """Attribue un locuteur à chaque segment Whisper.
+
+    Si le segment porte des horodatages par mot, chaque mot reçoit son propre
+    locuteur et le segment est redécoupé à chaque changement de voix. Sinon,
+    le segment entier va au locuteur qui le recouvre le plus longtemps.
+    """
     if not segments or not speaker_spans:
         return [dict(segment) for segment in segments]
 
     assigned_segments: list[dict[str, Any]] = []
     for segment in segments:
-        assigned_segment = dict(segment)
         seg_start = float(segment.get("start", 0.0))
         seg_end = float(segment.get("end", seg_start))
-        best_speaker = assigned_segment.get("speaker")
-        best_overlap = 0.0
+        segment_speaker = find_dominant_speaker(seg_start, seg_end, speaker_spans) or segment.get("speaker")
 
-        for span in speaker_spans:
-            overlap = compute_segment_overlap(seg_start, seg_end, float(span["start"]), float(span["end"]))
-            if overlap <= best_overlap:
-                continue
-            best_overlap = overlap
-            best_speaker = span["speaker"]
+        words = extract_timed_words(segment)
+        if words:
+            assigned_segments.extend(split_segment_by_word_speakers(segment, words, speaker_spans, segment_speaker))
+            continue
 
-        if best_speaker:
-            assigned_segment["speaker"] = best_speaker
+        assigned_segment = dict(segment)
+        if segment_speaker:
+            assigned_segment["speaker"] = segment_speaker
         assigned_segments.append(assigned_segment)
 
     return assigned_segments
@@ -2252,6 +2340,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
     if args.diarize:
         args.speaker_separation = True
+        # Les horodatages par mot permettent de couper un segment Whisper
+        # là où la voix change, au lieu de l'attribuer en bloc.
+        args.word_timestamps = True
 
     if args.hallucination_silence_threshold is not None:
         args.word_timestamps = True

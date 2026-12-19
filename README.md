@@ -419,7 +419,11 @@ Compte-rendu enrichi avec participants, resume, sujets, decisions, actions, acti
 - `--min-speakers`: nombre minimum d'intervenants attendu.
 - `--max-speakers`: nombre maximum d'intervenants attendu.
 
-`--diarize` active automatiquement `--speaker-separation`.
+`--diarize` active automatiquement `--speaker-separation` et `--word-timestamps`.
+Chaque mot reçoit son propre intervenant : un segment Whisper où deux personnes
+parlent est coupé au changement de voix, au lieu d'être attribué en bloc à la
+plus bavarde. Un mot tombé entre deux tours de parole prend l'intervenant de
+son voisin. Les horodatages par mot rendent la transcription un peu plus lente.
 
 ### OpenAI
 

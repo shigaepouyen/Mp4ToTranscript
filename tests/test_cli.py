@@ -13,6 +13,7 @@ from mp4_to_transcript.cli import (
     clean_macos_malloc_environment,
     cleanup_transcript_text,
     collect_input_files,
+    diarization_annotation_to_spans,
     count_pending_transcriptions,
     extract_structured_action_items,
     format_timestamp,
@@ -185,6 +186,139 @@ class TranscriptRenderingTests(unittest.TestCase):
         self.assertEqual(assigned[0]["speaker"], "Intervenant 1")
         self.assertEqual(assigned[1]["speaker"], "Intervenant 2")
 
+    def test_assign_speakers_splits_segment_on_word_level_speaker_change(self) -> None:
+        segments = [
+            {
+                "id": 0,
+                "start": 0.0,
+                "end": 4.0,
+                "text": " On valide le budget ? Oui, d'accord.",
+                "tokens": [1, 2, 3],
+                "words": [
+                    {"word": " On", "start": 0.0, "end": 0.3},
+                    {"word": " valide", "start": 0.3, "end": 0.8},
+                    {"word": " le", "start": 0.8, "end": 1.0},
+                    {"word": " budget", "start": 1.0, "end": 1.6},
+                    {"word": " ?", "start": 1.6, "end": 1.7},
+                    {"word": " Oui,", "start": 2.5, "end": 2.9},
+                    {"word": " d'accord.", "start": 2.9, "end": 3.5},
+                ],
+            }
+        ]
+        speaker_spans = [
+            {"start": 0.0, "end": 2.0, "speaker": "Intervenant 1"},
+            {"start": 2.4, "end": 4.0, "speaker": "Intervenant 2"},
+        ]
+
+        assigned = assign_speakers_to_segments(segments, speaker_spans)
+
+        self.assertEqual(len(assigned), 2)
+        self.assertEqual(assigned[0]["speaker"], "Intervenant 1")
+        self.assertEqual(assigned[0]["text"], "On valide le budget ?")
+        self.assertEqual((assigned[0]["start"], assigned[0]["end"]), (0.0, 1.7))
+        self.assertEqual(assigned[1]["speaker"], "Intervenant 2")
+        self.assertEqual(assigned[1]["text"], "Oui, d'accord.")
+        self.assertEqual((assigned[1]["start"], assigned[1]["end"]), (2.5, 3.5))
+        self.assertNotIn("tokens", assigned[0])
+        self.assertNotIn("id", assigned[1])
+
+    def test_assign_speakers_word_in_gap_inherits_neighbour_speaker(self) -> None:
+        segments = [
+            {
+                "start": 0.0,
+                "end": 3.0,
+                "text": " bonjour à tous",
+                "words": [
+                    {"word": " bonjour", "start": 0.0, "end": 0.8},
+                    {"word": " à", "start": 1.05, "end": 1.15},
+                    {"word": " tous", "start": 1.2, "end": 1.8},
+                ],
+            }
+        ]
+        speaker_spans = [
+            {"start": 0.0, "end": 1.0, "speaker": "Intervenant 1"},
+            {"start": 1.2, "end": 3.0, "speaker": "Intervenant 1"},
+        ]
+
+        assigned = assign_speakers_to_segments(segments, speaker_spans)
+
+        self.assertEqual(len(assigned), 1)
+        self.assertEqual(assigned[0]["speaker"], "Intervenant 1")
+        self.assertEqual(assigned[0]["text"], " bonjour à tous")
+
+    def test_diarized_labels_keep_their_number_through_rendering(self) -> None:
+        class FakeTurn:
+            def __init__(self, start: float, end: float) -> None:
+                self.start, self.end = start, end
+
+        class FakeAnnotation:
+            def itertracks(self, yield_label: bool = False):
+                yield FakeTurn(0.0, 2.0), None, "SPEAKER_00"
+                yield FakeTurn(2.0, 4.0), None, "SPEAKER_01"
+
+        result = {
+            "segments": assign_speakers_to_segments(
+                [
+                    {"start": 0.0, "end": 2.0, "text": "bonjour"},
+                    {"start": 2.0, "end": 4.0, "text": "salut"},
+                ],
+                diarization_annotation_to_spans(FakeAnnotation()),
+            )
+        }
+
+        rendered = render_transcript_text(result, include_timestamps=False, speaker_separation=True)
+
+        self.assertEqual(rendered, "Intervenant 1: bonjour\nIntervenant 2: salut")
+
+    def test_assign_speakers_falls_back_to_segment_overlap_without_words(self) -> None:
+        segments = [{"start": 0.0, "end": 4.0, "text": "bonjour", "words": []}]
+        speaker_spans = [
+            {"start": 0.0, "end": 1.0, "speaker": "Intervenant 1"},
+            {"start": 1.0, "end": 4.0, "speaker": "Intervenant 2"},
+        ]
+
+        assigned = assign_speakers_to_segments(segments, speaker_spans)
+
+        self.assertEqual(len(assigned), 1)
+        self.assertEqual(assigned[0]["speaker"], "Intervenant 2")
+
+    def test_word_level_split_renders_one_line_per_speaker(self) -> None:
+        result = {
+            "language": "fr",
+            "segments": assign_speakers_to_segments(
+                [
+                    {
+                        "start": 0.0,
+                        "end": 3.0,
+                        "text": " On commence ? Oui.",
+                        "words": [
+                            {"word": " On", "start": 0.0, "end": 0.4},
+                            {"word": " commence", "start": 0.4, "end": 1.0},
+                            {"word": " ?", "start": 1.0, "end": 1.1},
+                            {"word": " Oui.", "start": 2.0, "end": 2.4},
+                        ],
+                    },
+                    {"start": 3.0, "end": 5.0, "text": " Très bien, allons-y."},
+                ],
+                [
+                    {"start": 0.0, "end": 1.5, "speaker": "Intervenant 1"},
+                    {"start": 1.5, "end": 5.0, "speaker": "Intervenant 2"},
+                ],
+            ),
+        }
+
+        rendered = render_transcript_text(
+            result,
+            include_timestamps=False,
+            speaker_separation=True,
+        )
+
+        self.assertEqual(
+            rendered,
+            "Intervenant 1: On commence ?\n"
+            "Intervenant 2: Oui. Très bien, allons-y.",
+        )
+
     def test_extract_structured_action_items_infers_owner_and_due_date(self) -> None:
         segments = [
             {
@@ -355,6 +489,7 @@ class ArgParsingTests(unittest.TestCase):
 
         self.assertTrue(args.diarize)
         self.assertTrue(args.speaker_separation)
+        self.assertTrue(args.word_timestamps)
 
     def test_parse_args_keeps_explicit_hf_token(self) -> None:
         args = parse_args(["--input", "/tmp/meeting.m4a", "--diarize", "--hf-token", "hf_test_token"])
