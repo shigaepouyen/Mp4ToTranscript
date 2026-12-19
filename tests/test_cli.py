@@ -7,6 +7,7 @@ from unittest import mock
 
 from mp4_to_transcript.cli import (
     assign_speakers_to_segments,
+    build_diarization_options,
     build_batch_output_file,
     build_temperature_schedule,
     build_transcribe_options,
@@ -490,6 +491,25 @@ class ArgParsingTests(unittest.TestCase):
         self.assertTrue(args.diarize)
         self.assertTrue(args.speaker_separation)
         self.assertTrue(args.word_timestamps)
+
+    def test_parse_args_speakers_sets_exact_count_and_enables_diarization(self) -> None:
+        args = parse_args(["--input", "/tmp/meeting.m4a", "--speakers", "3"])
+
+        self.assertEqual((args.min_speakers, args.max_speakers), (3, 3))
+        self.assertTrue(args.diarize)
+        self.assertTrue(args.speaker_separation)
+        self.assertTrue(args.word_timestamps)
+
+    def test_build_diarization_options_uses_num_speakers_for_exact_count(self) -> None:
+        self.assertEqual(build_diarization_options(3, 3), {"num_speakers": 3})
+        self.assertEqual(build_diarization_options(2, 4), {"min_speakers": 2, "max_speakers": 4})
+        self.assertEqual(build_diarization_options(None, 4), {"max_speakers": 4})
+        self.assertEqual(build_diarization_options(None, None), {})
+
+    def test_parse_args_rejects_invalid_speakers(self) -> None:
+        for extra in (["--speakers", "0"], ["--speakers", "2", "--max-speakers", "4"]):
+            with self.subTest(extra=extra), mock.patch("sys.stderr"), self.assertRaises(SystemExit):
+                parse_args(["--input", "/tmp/meeting.m4a", *extra])
 
     def test_parse_args_keeps_explicit_hf_token(self) -> None:
         args = parse_args(["--input", "/tmp/meeting.m4a", "--diarize", "--hf-token", "hf_test_token"])

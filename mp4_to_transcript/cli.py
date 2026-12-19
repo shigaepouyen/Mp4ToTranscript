@@ -324,6 +324,9 @@ def clone_result_with_segments(result: dict[str, Any]) -> dict[str, Any]:
 
 def build_diarization_options(min_speakers: int | None, max_speakers: int | None) -> dict[str, Any]:
     options: dict[str, Any] = {}
+    if min_speakers is not None and min_speakers == max_speakers:
+        # Nombre exact connu : pyannote a un paramètre dédié.
+        return {"num_speakers": min_speakers}
     if min_speakers is not None:
         options["min_speakers"] = min_speakers
     if max_speakers is not None:
@@ -2235,6 +2238,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Token Hugging Face pour la diarisation. Par securite, prefere une variable d'environnement.",
     )
     parser.add_argument(
+        "--speakers",
+        type=int,
+        default=None,
+        help="Nombre exact d'intervenants, s'il est connu. Active --diarize. Equivaut a --min-speakers N --max-speakers N.",
+    )
+    parser.add_argument(
         "--min-speakers",
         type=int,
         default=None,
@@ -2316,6 +2325,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
     if args.hallucination_silence_threshold is not None and args.hallucination_silence_threshold <= 0:
         parser.error("--hallucination-silence-threshold doit etre strictement positif ou `none`.")
+
+    if args.speakers is not None:
+        if args.speakers <= 0:
+            parser.error("--speakers doit etre strictement positif.")
+        if args.min_speakers is not None or args.max_speakers is not None:
+            parser.error("--speakers ne se combine pas avec --min-speakers ou --max-speakers.")
+        args.min_speakers = args.max_speakers = args.speakers
+        args.diarize = True
 
     if args.min_speakers is not None and args.min_speakers <= 0:
         parser.error("--min-speakers doit etre strictement positif.")

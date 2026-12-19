@@ -416,8 +416,17 @@ Compte-rendu enrichi avec participants, resume, sujets, decisions, actions, acti
 - `--diarize`: active la diarisation avec `pyannote.audio`.
 - `--diarization-model`: modele Hugging Face utilise pour la diarisation.
 - `--hf-token`: token Hugging Face explicite.
+- `--speakers`: nombre exact d'intervenants, s'il est connu. Active `--diarize`. Ne se combine pas avec `--min-speakers` / `--max-speakers`.
 - `--min-speakers`: nombre minimum d'intervenants attendu.
 - `--max-speakers`: nombre maximum d'intervenants attendu.
+
+Donner le nombre d'intervenants est le réglage qui améliore le plus le résultat :
+sans lui, l'algorithme doit deviner combien de voix il entend, et c'est sa
+principale source d'erreur.
+
+```bash
+python3 Mp4ToTranscript.py --input reunion.m4a --speakers 3
+```
 
 `--diarize` active automatiquement `--speaker-separation` et `--word-timestamps`.
 Chaque mot reçoit son propre intervenant : un segment Whisper où deux personnes
