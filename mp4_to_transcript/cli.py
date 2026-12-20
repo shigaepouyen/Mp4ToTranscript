@@ -334,16 +334,59 @@ def build_diarization_options(min_speakers: int | None, max_speakers: int | None
     return options
 
 
-def load_pyannote_pipeline(model_name: str, auth_token: str, device: str) -> Any:
+PYANNOTE_PIPELINE_CACHE: dict[tuple[str, str], Any] = {}
+
+
+def fetch_pyannote_pipeline(model_name: str, auth_token: str) -> Any:
+    """Charge le pipeline pyannote une seule fois par modèle et par token."""
+    cache_key = (model_name, auth_token)
+    if cache_key in PYANNOTE_PIPELINE_CACHE:
+        return PYANNOTE_PIPELINE_CACHE[cache_key]
+
     try:
         from pyannote.audio import Pipeline  # type: ignore
     except ImportError as exc:
         raise RuntimeError(
             "La diarisation demande `pyannote.audio`, non installe.\n"
-            "Installe-la avec `python3 -m pip install pyannote.audio` puis relance avec un token Hugging Face."
+            "Installe-la avec `python3 -m pip install -e \".[diarization]\"` puis relance avec un token Hugging Face."
         ) from exc
 
     pipeline = Pipeline.from_pretrained(model_name, token=auth_token)
+    if pipeline is None:
+        raise RuntimeError(f"Le modele de diarisation `{model_name}` n'a pas pu etre telecharge.")
+    PYANNOTE_PIPELINE_CACHE[cache_key] = pipeline
+    return pipeline
+
+
+def require_huggingface_token(explicit_token: str | None) -> str:
+    token = find_huggingface_token(explicit_token)
+    if token is None:
+        raise RuntimeError(
+            "La diarisation requiert un token Hugging Face. "
+            f"Passe `--hf-token` ou definis une variable parmi: {', '.join(DEFAULT_HF_TOKEN_ENV_VARS)}."
+        )
+    return token
+
+
+def preflight_diarization(model_name: str, explicit_token: str | None) -> None:
+    """Vérifie l'accès au modèle de diarisation avant la transcription.
+
+    Un token absent ou un modèle non autorisé doit échouer tout de suite,
+    pas après plusieurs minutes de Whisper dont le résultat serait perdu.
+    """
+    token = require_huggingface_token(explicit_token)
+    try:
+        fetch_pyannote_pipeline(model_name, token)
+    except Exception as exc:
+        raise RuntimeError(
+            f"Acces impossible au modele de diarisation `{model_name}`: {exc}\n"
+            f"Verifie que tu as accepte ses conditions sur https://huggingface.co/{model_name} "
+            "avec le compte Hugging Face qui a cree le token."
+        ) from exc
+
+
+def load_pyannote_pipeline(model_name: str, auth_token: str, device: str) -> Any:
+    pipeline = fetch_pyannote_pipeline(model_name, auth_token)
 
     if device != "cpu":
         try:
@@ -1615,12 +1658,7 @@ def transcribe_source(
     if not diarize:
         return result
 
-    token = find_huggingface_token(diarization_token)
-    if token is None:
-        raise RuntimeError(
-            "La diarisation requiert un token Hugging Face. "
-            f"Passe `--hf-token` ou definis une variable parmi: {', '.join(DEFAULT_HF_TOKEN_ENV_VARS)}."
-        )
+    token = require_huggingface_token(diarization_token)
 
     return apply_speaker_diarization(
         result=result,
@@ -2416,6 +2454,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         skip_existing=args.skip_existing,
         output_format=args.format,
     )
+
+    if args.diarize and pending_transcriptions:
+        console.print(f"[blue]Verification de l'acces au modele de diarisation:[/blue] {args.diarization_model}")
+        try:
+            preflight_diarization(args.diarization_model, args.hf_token)
+        except Exception as exc:
+            console.print(f"[bold red]Erreur:[/bold red] {exc}")
+            return 1
 
     device = detect_device(args.device)
     model = None

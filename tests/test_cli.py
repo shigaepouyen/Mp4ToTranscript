@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from mp4_to_transcript import cli
 from mp4_to_transcript.cli import (
     assign_speakers_to_segments,
     build_diarization_options,
@@ -482,6 +483,56 @@ class OutputFormatTests(unittest.TestCase):
         output_file = build_batch_output_file(input_root, transcript_dir, file_path, output_format="md")
 
         self.assertEqual(output_file, transcript_dir / "clients" / "meeting.md")
+
+
+class DiarizationPreflightTests(unittest.TestCase):
+    def setUp(self) -> None:
+        cli.PYANNOTE_PIPELINE_CACHE.clear()
+        self.addCleanup(cli.PYANNOTE_PIPELINE_CACHE.clear)
+
+    def run_main_with_diarization(self, env: dict[str, str], fetch: mock.Mock) -> tuple[int, mock.Mock]:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            source = Path(tmp_dir) / "reunion.m4a"
+            source.write_bytes(b"audio")
+            with (
+                mock.patch.dict("os.environ", env, clear=True),
+                mock.patch.object(cli, "ensure_ffmpeg_available"),
+                mock.patch.object(cli, "load_whisper_module"),
+                mock.patch.object(cli, "estimate_total_duration_seconds", return_value=None),
+                mock.patch.object(cli, "load_whisper_model") as load_model,
+                mock.patch.object(cli, "fetch_pyannote_pipeline", fetch),
+                mock.patch.object(cli, "console"),
+            ):
+                code = cli.main(["--input", str(source), "--speakers", "2"])
+        return code, load_model
+
+    def test_gated_model_fails_before_whisper_runs(self) -> None:
+        fetch = mock.Mock(side_effect=RuntimeError("403 Client Error"))
+
+        code, load_model = self.run_main_with_diarization({"HF_TOKEN": "hf_test"}, fetch)
+
+        self.assertEqual(code, 1)
+        fetch.assert_called_once_with(cli.DEFAULT_DIARIZATION_MODEL, "hf_test")
+        load_model.assert_not_called()
+
+    def test_missing_token_fails_before_whisper_runs(self) -> None:
+        fetch = mock.Mock()
+
+        code, load_model = self.run_main_with_diarization({}, fetch)
+
+        self.assertEqual(code, 1)
+        fetch.assert_not_called()
+        load_model.assert_not_called()
+
+    def test_pipeline_is_downloaded_once_and_reused(self) -> None:
+        fake_pipeline_class = mock.Mock()
+        fake_module = mock.Mock(Pipeline=fake_pipeline_class)
+        with mock.patch.dict("sys.modules", {"pyannote": mock.Mock(), "pyannote.audio": fake_module}):
+            first = cli.fetch_pyannote_pipeline("org/modele", "hf_test")
+            second = cli.fetch_pyannote_pipeline("org/modele", "hf_test")
+
+        self.assertIs(first, second)
+        fake_pipeline_class.from_pretrained.assert_called_once_with("org/modele", token="hf_test")
 
 
 class ArgParsingTests(unittest.TestCase):
