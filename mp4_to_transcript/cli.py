@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import argparse
 import gc
+import hashlib
 import json
 import os
 import re
 import subprocess
+import sys
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -66,7 +68,24 @@ DISFLUENCY_RE = re.compile(
 WORD_REPETITION_RE = re.compile(r"\b(\w{3,})\s+\1\b", re.IGNORECASE)
 SPACE_BEFORE_PUNCTUATION_RE = re.compile(r"\s+([,;:.!?])")
 MISSING_SPACE_AFTER_PUNCTUATION_RE = re.compile(r"([,;:.!?])(?=[^\s,;:.!?])")
-SPEAKER_TOKEN_RE = re.compile(r"(?i)^(?:speaker|spk|intervenant)[ _-]?0*(\d+)$")
+SPEAKER_TOKEN_RE = re.compile(r"(?i)^(speaker|spk|intervenant)[ _-]?0*(\d+)$")
+DIARIZATION_SAMPLE_RATE = 16000
+MAX_SPEAKER_GAP_SECONDS = 1.0
+MAX_ISOLATED_WORDS = 2
+MAX_ISOLATED_SECONDS = 1.0
+MAX_ISOLATED_PAUSE_SECONDS = 0.3
+SHORT_REPLY_WORDS = frozenset(
+    "oui ouais ouaip non nan si ok okay d'accord voilà exactement exact carrément ah oh hum hmm mmh "
+    "bah merci super parfait bien yes yeah yep no right sure".split()
+)
+# Mots qui ne forment jamais une réplique à eux seuls : isolés au milieu de la
+# parole de quelqu'un, ils lui reviennent même après une pause.
+CONNECTOR_WORDS = frozenset(
+    "et ou mais donc or car que qui parce puis on je tu il elle ils elles nous vous le la les un une des du de "
+    "à au aux en ce cet cette ces là c'est est a and or but so the an of to i it".split()
+)
+MAX_BOUNDARY_WORDS = 3
+MAX_BOUNDARY_SECONDS = 1.5
 MACOS_MALLOC_ENV_VARS = (
     "MallocStackLogging",
     "MallocStackLoggingNoCompact",
@@ -259,7 +278,12 @@ def normalize_speaker_label(raw_label: object) -> str | None:
 
     match = SPEAKER_TOKEN_RE.match(label)
     if match:
-        return f"Intervenant {int(match.group(1)) + 1}"
+        number = int(match.group(2))
+        # pyannote numérote à partir de 0 (SPEAKER_00) ; « Intervenant N » est
+        # déjà numéroté à partir de 1 et ne doit pas être décalé une seconde fois.
+        if match.group(1).lower() != "intervenant":
+            number += 1
+        return f"Intervenant {number}"
 
     return label.replace("_", " ")
 
@@ -319,6 +343,9 @@ def clone_result_with_segments(result: dict[str, Any]) -> dict[str, Any]:
 
 def build_diarization_options(min_speakers: int | None, max_speakers: int | None) -> dict[str, Any]:
     options: dict[str, Any] = {}
+    if min_speakers is not None and min_speakers == max_speakers:
+        # Nombre exact connu : pyannote a un paramètre dédié.
+        return {"num_speakers": min_speakers}
     if min_speakers is not None:
         options["min_speakers"] = min_speakers
     if max_speakers is not None:
@@ -326,24 +353,79 @@ def build_diarization_options(min_speakers: int | None, max_speakers: int | None
     return options
 
 
-def load_pyannote_pipeline(model_name: str, auth_token: str, device: str) -> Any:
+PYANNOTE_PIPELINE_CACHE: dict[tuple[str, str], Any] = {}
+
+
+def fetch_pyannote_pipeline(model_name: str, auth_token: str) -> Any:
+    """Charge le pipeline pyannote une seule fois par modèle et par token."""
+    cache_key = (model_name, auth_token)
+    if cache_key in PYANNOTE_PIPELINE_CACHE:
+        return PYANNOTE_PIPELINE_CACHE[cache_key]
+
     try:
         from pyannote.audio import Pipeline  # type: ignore
     except ImportError as exc:
         raise RuntimeError(
             "La diarisation demande `pyannote.audio`, non installe.\n"
-            "Installe-la avec `python3 -m pip install pyannote.audio` puis relance avec un token Hugging Face."
+            "Installe-la avec `python3 -m pip install -e \".[diarization]\"` puis relance avec un token Hugging Face."
         ) from exc
 
     pipeline = Pipeline.from_pretrained(model_name, token=auth_token)
+    if pipeline is None:
+        raise RuntimeError(f"Le modele de diarisation `{model_name}` n'a pas pu etre telecharge.")
+    PYANNOTE_PIPELINE_CACHE[cache_key] = pipeline
+    return pipeline
+
+
+def require_huggingface_token(explicit_token: str | None) -> str:
+    token = find_huggingface_token(explicit_token)
+    if token is None:
+        raise RuntimeError(
+            "La diarisation requiert un token Hugging Face. "
+            f"Passe `--hf-token` ou definis une variable parmi: {', '.join(DEFAULT_HF_TOKEN_ENV_VARS)}."
+        )
+    return token
+
+
+def preflight_diarization(model_name: str, explicit_token: str | None, requested_device: str) -> None:
+    """Vérifie l'accès au modèle de diarisation avant la transcription.
+
+    Un token absent ou un modèle non autorisé doit échouer tout de suite,
+    pas après plusieurs minutes de Whisper dont le résultat serait perdu.
+    """
+    token = require_huggingface_token(explicit_token)
+    try:
+        fetch_pyannote_pipeline(model_name, token)
+    except Exception as exc:
+        raise RuntimeError(
+            f"Acces impossible au modele de diarisation `{model_name}`: {exc}\n"
+            f"Verifie que tu as accepte ses conditions sur https://huggingface.co/{model_name} "
+            "avec le compte Hugging Face qui a cree le token."
+        ) from exc
+
+    device = detect_device(requested_device)
+    if device == "cpu" and requested_device != "cpu":
+        raise RuntimeError(
+            "Aucun GPU utilisable pour la diarisation. Le processeur est lent et peut bloquer la machine : "
+            "ajoute `--device cpu` pour l'accepter."
+        )
+    load_pyannote_pipeline(model_name, token, device)
+
+
+def load_pyannote_pipeline(model_name: str, auth_token: str, device: str) -> Any:
+    pipeline = fetch_pyannote_pipeline(model_name, auth_token)
 
     if device != "cpu":
         try:
             import torch
 
             pipeline.to(torch.device(device))
-        except Exception:
-            console.print(f"[yellow]Impossible d'envoyer la diarisation sur {device}, execution sur cpu.[/yellow]")
+        except Exception as exc:
+            raise RuntimeError(
+                f"Impossible de lancer la diarisation sur {device}: {exc}\n"
+                "Le processeur peut prendre le relais, mais il est lent et peut bloquer la machine : "
+                "ajoute `--device cpu` pour l'accepter."
+            ) from exc
 
     return pipeline
 
@@ -379,33 +461,342 @@ def compute_segment_overlap(start_a: float, end_a: float, start_b: float, end_b:
     return max(0.0, min(end_a, end_b) - max(start_a, start_b))
 
 
+def find_dominant_speaker(start: float, end: float, speaker_spans: Sequence[dict[str, Any]]) -> str | None:
+    best_speaker: str | None = None
+    best_overlap = 0.0
+    for span in speaker_spans:
+        overlap = compute_segment_overlap(start, end, float(span["start"]), float(span["end"]))
+        if overlap > best_overlap:
+            best_overlap = overlap
+            best_speaker = span["speaker"]
+    return best_speaker
+
+
+def extract_timed_words(segment: dict[str, Any]) -> list[dict[str, Any]]:
+    words: list[dict[str, Any]] = []
+    for raw_word in segment.get("words") or []:
+        if not isinstance(raw_word, dict):
+            return []
+        text = str(raw_word.get("word", ""))
+        if not text.strip():
+            continue
+        try:
+            start = float(raw_word["start"])
+            end = float(raw_word["end"])
+        except (KeyError, TypeError, ValueError):
+            return []
+        words.append({**raw_word, "word": text, "start": start, "end": max(start, end)})
+    return words
+
+
+def find_nearest_speaker(start: float, end: float, speaker_spans: Sequence[dict[str, Any]]) -> str | None:
+    """Locuteur du tour de parole le plus proche, s'il est à moins de MAX_SPEAKER_GAP_SECONDS."""
+    best_speaker: str | None = None
+    best_gap = MAX_SPEAKER_GAP_SECONDS
+    for span in speaker_spans:
+        gap = max(0.0, float(span["start"]) - end, start - float(span["end"]))
+        if gap < best_gap:
+            best_gap = gap
+            best_speaker = span["speaker"]
+    return best_speaker
+
+
+def merge_word_fragments(words: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Recolle les fragments d'un même mot (« c » + « 'est »).
+
+    Seuls l'apostrophe et le trait d'union recollent : les langues écrites
+    sans espaces ne doivent pas voir tout un segment fondu en un seul mot.
+    """
+    merged: list[dict[str, Any]] = []
+    for word in words:
+        text = word["word"]
+        if merged and not text[0].isspace() and (text[0] in "'’-" or merged[-1]["word"][-1] in "'’-"):
+            merged[-1] = {**merged[-1], "word": merged[-1]["word"] + word["word"], "end": word["end"]}
+        else:
+            merged.append(dict(word))
+    return merged
+
+
+def resolve_word_speakers(
+    words: Sequence[dict[str, Any]],
+    speaker_spans: Sequence[dict[str, Any]],
+    fallback_speaker: str | None,
+) -> list[str | None]:
+    speakers = [find_dominant_speaker(word["start"], word["end"], speaker_spans) for word in words]
+
+    # Un mot tombé entre deux tours de parole prend le locuteur de son voisin,
+    # pour éviter qu'une imprécision d'horodatage ne crée un faux changement.
+    for order in (range(len(speakers)), range(len(speakers) - 1, -1, -1)):
+        neighbour: str | None = None
+        for index in order:
+            if speakers[index] is None:
+                speakers[index] = neighbour
+            else:
+                neighbour = speakers[index]
+    return [speaker or fallback_speaker for speaker in speakers]
+
+
+def normalize_tokens(text: str) -> list[str]:
+    return [token.strip(".,;:!?…\"«»").lower().replace("’", "'") for token in text.split()]
+
+
+def is_short_reply(text: str) -> bool:
+    return any(token in SHORT_REPLY_WORDS for token in normalize_tokens(text))
+
+
+def ends_sentence(word: dict[str, Any]) -> bool:
+    return word["word"].rstrip(" \"»").endswith((".", "?", "!", "…"))
+
+
+def snap_speaker_changes_to_sentences(words: Sequence[dict[str, Any]], speakers: list[str | None]) -> None:
+    """Déplace un changement de voix de quelques mots jusqu'à la limite de phrase.
+
+    Les horodatages de Whisper et de pyannote se décalent d'une fraction de
+    seconde, ce qui laisse le début (ou la fin) d'une phrase chez l'autre
+    personne : « ... C'est ce que | je voulais dire. » Seul le plus petit
+    morceau de la phrase bouge ; sinon une courte réponse serait avalée.
+    """
+
+    def sentence_words_before(index: int) -> int:
+        count = 0
+        while index - count > 0 and speakers[index - count - 1] == speakers[index - 1]:
+            if ends_sentence(words[index - count - 1]):
+                break
+            count += 1
+        return count
+
+    def sentence_words_after(index: int) -> int:
+        count = 0
+        while index + count < len(words) and speakers[index + count] == speakers[index]:
+            count += 1
+            if ends_sentence(words[index + count - 1]):
+                break
+        return count
+
+    def movable(first: int, last: int) -> bool:
+        return (
+            words[last]["end"] - words[first]["start"] <= MAX_BOUNDARY_SECONDS
+            and not is_short_reply("".join(word["word"] for word in words[first : last + 1]))
+        )
+
+    for index in range(1, len(words)):
+        before, after = speakers[index - 1], speakers[index]
+        # Une majuscule annonce une nouvelle phrase : la coupure est déjà bonne.
+        if before is None or after is None or before == after or words[index]["word"].strip()[:1].isupper():
+            continue
+        if ends_sentence(words[index - 1]):
+            continue
+
+        # Début de phrase resté chez la personne précédente.
+        first = index - 1
+        while first > 0 and index - first < MAX_BOUNDARY_WORDS and not ends_sentence(words[first - 1]):
+            first -= 1
+        if (
+            first > 0
+            and ends_sentence(words[first - 1])
+            and all(speaker == before for speaker in speakers[first:index])
+            and index - first <= sentence_words_after(index)
+            and movable(first, index - 1)
+        ):
+            speakers[first:index] = [after] * (index - first)
+            continue
+
+        # Fin de phrase partie chez la personne suivante.
+        last = index
+        while last + 1 < len(words) and last - index + 1 < MAX_BOUNDARY_WORDS and not ends_sentence(words[last]):
+            last += 1
+        if (
+            ends_sentence(words[last])
+            and all(speaker == after for speaker in speakers[index : last + 1])
+            and last + 1 - index < sentence_words_before(index)
+            and words[index]["start"] - words[index - 1]["end"] <= MAX_ISOLATED_PAUSE_SECONDS
+            and movable(index, last)
+        ):
+            speakers[index : last + 1] = [before] * (last + 1 - index)
+
+
+def absorb_isolated_words(words: Sequence[dict[str, Any]], speakers: list[str | None]) -> None:
+    """Rend à son voisin un ou deux mots arrachés au milieu de sa phrase.
+
+    Ne touche ni aux vraies réponses courtes (« oui », « d'accord »), ni aux
+    mots séparés du reste par une pause, qui peuvent venir de l'autre personne,
+    sauf les mots de liaison (« et », « donc »), qui ne sont jamais une réplique.
+    """
+    start = 0
+    while start < len(words):
+        end = start
+        while end < len(words) and speakers[end] == speakers[start]:
+            end += 1
+        if (
+            0 < start
+            and end < len(words)
+            and speakers[start - 1] is not None
+            and speakers[start - 1] == speakers[end]
+            and end - start <= MAX_ISOLATED_WORDS
+        ):
+            text = "".join(word["word"] for word in words[start:end])
+            only_connectors = all(token in CONNECTOR_WORDS for token in normalize_tokens(text))
+            fluent = (
+                words[end - 1]["end"] - words[start]["start"] <= MAX_ISOLATED_SECONDS
+                and words[start]["start"] - words[start - 1]["end"] <= MAX_ISOLATED_PAUSE_SECONDS
+                and words[end]["start"] - words[end - 1]["end"] <= MAX_ISOLATED_PAUSE_SECONDS
+            )
+            if only_connectors or (fluent and not is_short_reply(text)):
+                speakers[start:end] = [speakers[end]] * (end - start)
+        start = end
+
+
+def split_segment_by_word_speakers(
+    segment: dict[str, Any],
+    words: Sequence[dict[str, Any]],
+    speakers: Sequence[str | None],
+) -> list[dict[str, Any]]:
+    runs: list[tuple[str | None, list[dict[str, Any]]]] = []
+    for word, speaker in zip(words, speakers):
+        if runs and runs[-1][0] == speaker:
+            runs[-1][1].append(word)
+        else:
+            runs.append((speaker, [word]))
+
+    if len(runs) == 1:
+        single = dict(segment)
+        if runs[0][0]:
+            single["speaker"] = runs[0][0]
+        return [single]
+
+    pieces: list[dict[str, Any]] = []
+    for speaker, run_words in runs:
+        piece = {key: value for key, value in segment.items() if key not in {"tokens", "id", "speaker"}}
+        piece["start"] = run_words[0]["start"]
+        piece["end"] = run_words[-1]["end"]
+        piece["text"] = "".join(word["word"] for word in run_words).strip()
+        piece["words"] = list(run_words)
+        if speaker:
+            piece["speaker"] = speaker
+        pieces.append(piece)
+    return pieces
+
+
 def assign_speakers_to_segments(
     segments: Sequence[dict[str, Any]],
     speaker_spans: Sequence[dict[str, Any]],
 ) -> list[dict[str, Any]]:
+    """Attribue un locuteur à chaque segment Whisper.
+
+    Si le segment porte des horodatages par mot, chaque mot reçoit son propre
+    locuteur et le segment est redécoupé à chaque changement de voix. Sinon,
+    le segment entier va au locuteur qui le recouvre le plus longtemps.
+    """
     if not segments or not speaker_spans:
         return [dict(segment) for segment in segments]
 
-    assigned_segments: list[dict[str, Any]] = []
+    segment_words: list[list[dict[str, Any]]] = []
+    segment_speakers: list[list[str | None]] = []
     for segment in segments:
+        start = float(segment.get("start", 0.0))
+        end = float(segment.get("end", start))
+        fallback = (
+            find_dominant_speaker(start, end, speaker_spans)
+            or segment.get("speaker")
+            or find_nearest_speaker(start, end, speaker_spans)
+        )
+        words = merge_word_fragments(extract_timed_words(segment))
+        segment_words.append(words)
+        # Sans horodatage par mot, le segment entier compte pour un seul bloc.
+        segment_speakers.append(resolve_word_speakers(words, speaker_spans, fallback) if words else [fallback])
+
+    # Le lissage regarde à travers les segments : Whisper coupe souvent en
+    # pleine phrase, et un mot isolé peut se trouver au bord d'un segment.
+    flat_words: list[dict[str, Any]] = []
+    for segment, words in zip(segments, segment_words):
+        start = float(segment.get("start", 0.0))
+        flat_words.extend(
+            words or [{"word": str(segment.get("text", "")), "start": start, "end": float(segment.get("end", start))}]
+        )
+    flat_speakers = [speaker for speakers in segment_speakers for speaker in speakers]
+    # Rendre les mots isolés d'abord, sinon le recalage attirerait vers eux la
+    # fin de la phrase ; puis de nouveau, car il peut laisser d'autres restes.
+    absorb_isolated_words(flat_words, flat_speakers)
+    snap_speaker_changes_to_sentences(flat_words, flat_speakers)
+    absorb_isolated_words(flat_words, flat_speakers)
+
+    assigned_segments: list[dict[str, Any]] = []
+    position = 0
+    for segment, words, speakers in zip(segments, segment_words, segment_speakers):
+        smoothed = flat_speakers[position : position + len(speakers)]
+        position += len(speakers)
+        if words:
+            assigned_segments.extend(split_segment_by_word_speakers(segment, words, smoothed))
+            continue
         assigned_segment = dict(segment)
-        seg_start = float(segment.get("start", 0.0))
-        seg_end = float(segment.get("end", seg_start))
-        best_speaker = assigned_segment.get("speaker")
-        best_overlap = 0.0
-
-        for span in speaker_spans:
-            overlap = compute_segment_overlap(seg_start, seg_end, float(span["start"]), float(span["end"]))
-            if overlap <= best_overlap:
-                continue
-            best_overlap = overlap
-            best_speaker = span["speaker"]
-
-        if best_speaker:
-            assigned_segment["speaker"] = best_speaker
+        # Un segment sans mots horodatés garde son attribution d'origine.
+        if speakers[0]:
+            assigned_segment["speaker"] = speakers[0]
         assigned_segments.append(assigned_segment)
 
     return assigned_segments
+
+
+def load_audio_for_diarization(file_path: Path) -> dict[str, Any]:
+    """Décode l'audio en mémoire (mono, 16 kHz) au format attendu par pyannote.
+
+    Lu directement depuis un fichier, l'audio fait échouer pyannote dès que la
+    durée de l'en-tête dépasse un peu l'audio réel, ce qui arrive avec des m4a.
+    """
+    import torch
+
+    process = subprocess.run(
+        [
+            "ffmpeg", "-nostdin", "-v", "error", "-i", str(file_path),
+            "-vn", "-ac", "1", "-ar", str(DIARIZATION_SAMPLE_RATE), "-f", "f32le", "-",
+        ],
+        capture_output=True,
+        env=clean_macos_malloc_environment(),
+        check=False,
+    )
+    if process.returncode != 0 or not process.stdout:
+        detail = process.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"Lecture de l'audio impossible pour la diarisation: {detail or 'aucun son trouve'}")
+
+    waveform = torch.frombuffer(bytearray(process.stdout), dtype=torch.float32).unsqueeze(0)
+    return {"waveform": waveform, "sample_rate": DIARIZATION_SAMPLE_RATE, "uri": file_path.stem}
+
+
+def detect_speaker_spans(
+    file_path: Path,
+    diarization_model: str,
+    diarization_token: str,
+    device: str,
+    min_speakers: int | None,
+    max_speakers: int | None,
+) -> list[dict[str, Any]]:
+    """Tours de parole du fichier, gardés en cache d'un lancement à l'autre.
+
+    Sans cache, pyannote pourrait numéroter les voix autrement à chaque
+    lancement et les noms donnés tomberaient sur les mauvaises personnes.
+    """
+    options = build_diarization_options(min_speakers=min_speakers, max_speakers=max_speakers)
+    cache_file = transcript_cache_path(file_path, {"diarization_model": diarization_model, **options})
+    cached = read_cached_transcript(cache_file)
+    if cached is not None:
+        console.print("[blue]Diarisation deja en cache:[/blue] memes numeros d'intervenants.")
+        return cached["segments"]
+
+    console.print("[blue]Diarisation en cours...[/blue]")
+    diarization_pipeline = load_pyannote_pipeline(diarization_model, diarization_token, device)
+    diarization_result = diarization_pipeline(load_audio_for_diarization(file_path), **options)
+    # Comparer à None : une annotation vide est « fausse » sans être absente.
+    annotation = getattr(diarization_result, "exclusive_speaker_diarization", None)
+    if annotation is None:
+        annotation = getattr(diarization_result, "speaker_diarization", None)
+    if annotation is None:
+        annotation = diarization_result
+    speaker_spans = diarization_annotation_to_spans(annotation)
+    if speaker_spans:
+        write_cached_transcript(cache_file, {"segments": speaker_spans})
+    else:
+        console.print("[yellow]Aucune voix detectee par la diarisation : texte ecrit sans intervenants.[/yellow]")
+    return speaker_spans
 
 
 def apply_speaker_diarization(
@@ -417,20 +808,30 @@ def apply_speaker_diarization(
     min_speakers: int | None,
     max_speakers: int | None,
 ) -> dict[str, Any]:
-    diarization_pipeline = load_pyannote_pipeline(diarization_model, diarization_token, device)
-    diarization_result = diarization_pipeline(
-        str(file_path),
-        **build_diarization_options(min_speakers=min_speakers, max_speakers=max_speakers),
+    speaker_spans = detect_speaker_spans(
+        file_path, diarization_model, diarization_token, device, min_speakers, max_speakers
     )
-    annotation = (
-        getattr(diarization_result, "exclusive_speaker_diarization", None)
-        or getattr(diarization_result, "speaker_diarization", None)
-        or diarization_result
-    )
-    speaker_spans = diarization_annotation_to_spans(annotation)
     enriched_result = clone_result_with_segments(result)
     enriched_result["segments"] = assign_speakers_to_segments(enriched_result.get("segments") or [], speaker_spans)
     return enriched_result
+
+
+def rename_speakers(result: dict[str, Any], speaker_names: Sequence[str]) -> dict[str, Any]:
+    """Remplace « Intervenant N » par le N-ième nom ; un nom vide garde le numéro."""
+    names = {f"Intervenant {index}": name for index, name in enumerate(speaker_names, start=1) if name}
+    if not names:
+        return result
+
+    renamed = clone_result_with_segments(result)
+    detected = set(collect_detected_speakers(renamed["segments"]))
+    for label, name in names.items():
+        if label not in detected:
+            console.print(f"[yellow]Nom inutilise:[/yellow] {name} ({label} n'existe pas dans ce fichier).")
+    for segment in renamed["segments"]:
+        speaker = segment.get("speaker")
+        if speaker in names:
+            segment["speaker"] = names[speaker]
+    return renamed
 
 
 def group_segments_by_speaker(segments: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1484,6 +1885,52 @@ def run_whisper(
     return mlx_whisper.transcribe(str(file_path), path_or_hf_repo=model, **options)  # type: ignore[no-any-return]
 
 
+def transcript_cache_path(file_path: Path, options: dict[str, Any]) -> Path:
+    digest = hashlib.sha256()
+    with file_path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    digest.update(json.dumps(options, sort_keys=True).encode())
+    root = os.environ.get("MP4_TRANSCRIPT_CACHE_DIR") or Path.home() / "Library/Caches/Mp4ToTranscript"
+    return Path(root) / "cli" / f"{digest.hexdigest()}.json"
+
+
+def read_cached_transcript(cache_file: Path) -> dict[str, Any] | None:
+    try:
+        cached = json.loads(cache_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return cached if isinstance(cached, dict) and isinstance(cached.get("segments"), list) else None
+
+
+def write_cached_transcript(cache_file: Path, result: dict[str, Any]) -> None:
+    from .desktop_worker import save_cache
+
+    try:
+        save_cache(cache_file, result)
+    except Exception as exc:
+        # Le cache est un filet de sécurité : son échec ne doit rien bloquer.
+        console.print(f"[yellow]Mise en cache impossible:[/yellow] {exc}")
+
+
+def free_whisper_memory() -> None:
+    """Retire Whisper de la mémoire avant de lancer pyannote.
+
+    mlx_whisper garde le modèle chargé dans ModelHolder ; les deux modèles
+    ensemble peuvent saturer la mémoire et figer la machine.
+    """
+    # `mlx_whisper.transcribe` désigne la fonction : passer par sys.modules.
+    holder = getattr(sys.modules.get("mlx_whisper.transcribe"), "ModelHolder", None)
+    if holder is not None:
+        holder.model = None
+        holder.model_path = None
+    gc.collect()
+    mlx_core = sys.modules.get("mlx.core")
+    clear_cache = getattr(mlx_core, "clear_cache", None)
+    if clear_cache is not None:
+        clear_cache()
+
+
 def transcribe_source(
     model: Any,
     file_path: Path,
@@ -1504,34 +1951,59 @@ def transcribe_source(
     diarization_token: str | None,
     min_speakers: int | None,
     max_speakers: int | None,
+    speaker_names: Sequence[str],
 ) -> dict[str, Any]:
-    result = run_whisper(
-        model=model,
-        file_path=file_path,
-        language=language,
-        prompt=prompt,
-        temperature=temperature,
-        device=device,
-        temperature_increment_on_fallback=temperature_increment_on_fallback,
-        condition_on_previous_text=condition_on_previous_text,
-        carry_initial_prompt=carry_initial_prompt,
-        compression_ratio_threshold=compression_ratio_threshold,
-        logprob_threshold=logprob_threshold,
-        no_speech_threshold=no_speech_threshold,
-        word_timestamps=word_timestamps,
-        hallucination_silence_threshold=hallucination_silence_threshold,
-    )
-    if not diarize:
-        return result
-
-    token = find_huggingface_token(diarization_token)
-    if token is None:
-        raise RuntimeError(
-            "La diarisation requiert un token Hugging Face. "
-            f"Passe `--hf-token` ou definis une variable parmi: {', '.join(DEFAULT_HF_TOKEN_ENV_VARS)}."
+    def transcribe() -> dict[str, Any]:
+        return run_whisper(
+            model=model,
+            file_path=file_path,
+            language=language,
+            prompt=prompt,
+            temperature=temperature,
+            device=device,
+            temperature_increment_on_fallback=temperature_increment_on_fallback,
+            condition_on_previous_text=condition_on_previous_text,
+            carry_initial_prompt=carry_initial_prompt,
+            compression_ratio_threshold=compression_ratio_threshold,
+            logprob_threshold=logprob_threshold,
+            no_speech_threshold=no_speech_threshold,
+            word_timestamps=word_timestamps,
+            hallucination_silence_threshold=hallucination_silence_threshold,
         )
 
-    return apply_speaker_diarization(
+    if not diarize:
+        return transcribe()
+
+    # La diarisation peut échouer ou être interrompue : la transcription est
+    # gardée pour qu'une relance ne repasse pas par Whisper.
+    cache_file = transcript_cache_path(
+        file_path,
+        {
+            "model": model,
+            "language": language,
+            "prompt": prompt,
+            "temperature": temperature,
+            "temperature_increment_on_fallback": temperature_increment_on_fallback,
+            "condition_on_previous_text": condition_on_previous_text,
+            "carry_initial_prompt": carry_initial_prompt,
+            "compression_ratio_threshold": compression_ratio_threshold,
+            "logprob_threshold": logprob_threshold,
+            "no_speech_threshold": no_speech_threshold,
+            "word_timestamps": word_timestamps,
+            "hallucination_silence_threshold": hallucination_silence_threshold,
+        },
+    )
+    result = read_cached_transcript(cache_file)
+    if result is None:
+        result = transcribe()
+        write_cached_transcript(cache_file, result)
+        free_whisper_memory()
+    else:
+        console.print("[blue]Transcription deja en cache:[/blue] reprise directe a la diarisation.")
+
+    token = require_huggingface_token(diarization_token)
+
+    diarized = apply_speaker_diarization(
         result=result,
         file_path=file_path,
         diarization_model=diarization_model,
@@ -1540,6 +2012,7 @@ def transcribe_source(
         min_speakers=min_speakers,
         max_speakers=max_speakers,
     )
+    return rename_speakers(diarized, speaker_names)
 
 
 def render_transcription(
@@ -1594,6 +2067,7 @@ def transcribe_media_file(
     diarization_token: str | None,
     min_speakers: int | None,
     max_speakers: int | None,
+    speaker_names: Sequence[str],
     llm_provider: str,
     llm_model: str,
     openai_api_key: str | None,
@@ -1618,6 +2092,7 @@ def transcribe_media_file(
         diarization_token=diarization_token,
         min_speakers=min_speakers,
         max_speakers=max_speakers,
+        speaker_names=speaker_names,
     )
     return render_transcription(
         result,
@@ -1633,8 +2108,10 @@ def transcribe_media_file(
 
 
 def load_whisper_model(whisper_module: Any, model_name: str, device: str) -> tuple[Any, str]:
-    # mlx_whisper loads on first transcribe call via path_or_hf_repo; no pre-load step needed
-    return model_name, "mlx"
+    # mlx_whisper loads on first transcribe call via path_or_hf_repo; no pre-load step needed.
+    # Il choisit Metal seul : `device` ne sert qu'à pyannote et doit rester un nom
+    # connu de PyTorch (« mlx » n'en est pas un et forçait la diarisation sur le CPU).
+    return model_name, device
 
 
 def release_whisper_model(model: Any, device: str) -> None:
@@ -1669,6 +2146,7 @@ def transcribe_to_output(
     diarization_token: str | None,
     min_speakers: int | None,
     max_speakers: int | None,
+    speaker_names: Sequence[str],
     llm_provider: str,
     llm_model: str,
     openai_api_key: str | None,
@@ -1700,6 +2178,7 @@ def transcribe_to_output(
             diarization_token=diarization_token,
             min_speakers=min_speakers,
             max_speakers=max_speakers,
+            speaker_names=speaker_names,
         )
         if not txt_skip:
             txt_text = render_transcription(
@@ -1756,6 +2235,7 @@ def transcribe_to_output(
         diarization_token=diarization_token,
         min_speakers=min_speakers,
         max_speakers=max_speakers,
+        speaker_names=speaker_names,
         llm_provider=llm_provider,
         llm_model=llm_model,
         openai_api_key=openai_api_key,
@@ -1819,6 +2299,7 @@ def transcribe_single_file(model: Any, input_file: Path, output_file: Path, args
         diarization_token=args.hf_token,
         min_speakers=args.min_speakers,
         max_speakers=args.max_speakers,
+        speaker_names=args.speaker_names,
         llm_provider=args.llm_provider,
         llm_model=args.llm_model,
         openai_api_key=args.openai_api_key,
@@ -1901,6 +2382,7 @@ def transcribe_directory(
                         diarization_token=args.hf_token,
                         min_speakers=args.min_speakers,
                         max_speakers=args.max_speakers,
+                        speaker_names=args.speaker_names,
                         llm_provider=args.llm_provider,
                         llm_model=args.llm_model,
                         openai_api_key=args.openai_api_key,
@@ -1955,6 +2437,7 @@ def transcribe_directory(
                     diarization_token=args.hf_token,
                     min_speakers=args.min_speakers,
                     max_speakers=args.max_speakers,
+                    speaker_names=args.speaker_names,
                     llm_provider=args.llm_provider,
                     llm_model=args.llm_model,
                     openai_api_key=args.openai_api_key,
@@ -2037,7 +2520,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--device",
         choices=("auto", "cpu", "cuda", "mps"),
         default="auto",
-        help="Ignore avec mlx-whisper (Metal utilise automatiquement sur Apple Silicon). Conserve pour compatibilite.",
+        help="Device de la diarisation (auto: GPU si disponible). Sans effet sur mlx-whisper, qui utilise toujours Metal.",
     )
     parser.add_argument(
         "--prompt",
@@ -2147,16 +2630,30 @@ def build_parser() -> argparse.ArgumentParser:
         help="Token Hugging Face pour la diarisation. Par securite, prefere une variable d'environnement.",
     )
     parser.add_argument(
+        "--speakers",
+        type=int,
+        default=None,
+        help="Nombre exact d'intervenants, s'il est connu. Active --diarize. Equivaut a --min-speakers N --max-speakers N.",
+    )
+    parser.add_argument(
+        "--speaker-names",
+        default=None,
+        help=(
+            "Noms separes par des virgules, dans l'ordre des numeros: \"Alice,Bruno\" nomme Intervenant 1 et 2. "
+            "Laisse un nom vide pour garder le numero. Active --diarize. Fichier unique seulement."
+        ),
+    )
+    parser.add_argument(
         "--min-speakers",
         type=int,
         default=None,
-        help="Nombre minimum d'intervenants attendu pour aider la diarisation.",
+        help="Nombre minimum d'intervenants attendu. Active --diarize.",
     )
     parser.add_argument(
         "--max-speakers",
         type=int,
         default=None,
-        help="Nombre maximum d'intervenants attendu pour aider la diarisation.",
+        help="Nombre maximum d'intervenants attendu. Active --diarize.",
     )
     parser.add_argument(
         "--llm-provider",
@@ -2229,6 +2726,13 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     if args.hallucination_silence_threshold is not None and args.hallucination_silence_threshold <= 0:
         parser.error("--hallucination-silence-threshold doit etre strictement positif ou `none`.")
 
+    if args.speakers is not None:
+        if args.speakers <= 0:
+            parser.error("--speakers doit etre strictement positif.")
+        if args.min_speakers is not None or args.max_speakers is not None:
+            parser.error("--speakers ne se combine pas avec --min-speakers ou --max-speakers.")
+        args.min_speakers = args.max_speakers = args.speakers
+
     if args.min_speakers is not None and args.min_speakers <= 0:
         parser.error("--min-speakers doit etre strictement positif.")
 
@@ -2242,6 +2746,19 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     ):
         parser.error("--min-speakers ne peut pas etre superieur a --max-speakers.")
 
+    if args.min_speakers is not None or args.max_speakers is not None:
+        # Donner un nombre d'intervenants n'a de sens qu'avec la diarisation :
+        # l'ignorer en silence produirait un texte sans aucun intervenant.
+        args.diarize = True
+
+    if args.speaker_names is None:
+        args.speaker_names = []
+    else:
+        args.speaker_names = [normalize_transcript_text(name) for name in args.speaker_names.split(",")]
+        if not any(args.speaker_names):
+            parser.error("--speaker-names doit contenir au moins un nom.")
+        args.diarize = True
+
     if args.output:
         output_path = Path(args.output).expanduser()
         if is_supported_output_path(output_path) and output_path.suffix.lower() != OUTPUT_SUFFIXES[args.format]:
@@ -2252,6 +2769,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
     if args.diarize:
         args.speaker_separation = True
+        # Les horodatages par mot permettent de couper un segment Whisper
+        # là où la voix change, au lieu de l'attribuer en bloc.
+        args.word_timestamps = True
 
     if args.hallucination_silence_threshold is not None:
         args.word_timestamps = True
@@ -2271,6 +2791,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
 
     input_path = Path(args.input).expanduser()
+
+    if args.speaker_names and input_path.is_dir():
+        # Les numéros sont propres à chaque fichier : les mêmes noms seraient faux ailleurs.
+        console.print("[bold red]Erreur:[/bold red] --speaker-names s'utilise sur un seul fichier, pas sur un dossier.")
+        return 1
 
     try:
         ensure_ffmpeg_available()
@@ -2309,7 +2834,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         output_format=args.format,
     )
 
+    if args.diarize and pending_transcriptions:
+        # A définir avant l'import de torch : une opération absente de Metal
+        # passe sur le CPU au lieu de faire échouer toute la diarisation.
+        os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
+        console.print(f"[blue]Verification de l'acces au modele de diarisation:[/blue] {args.diarization_model}")
+        try:
+            preflight_diarization(args.diarization_model, args.hf_token, args.device)
+        except Exception as exc:
+            console.print(f"[bold red]Erreur:[/bold red] {exc}")
+            return 1
+
     device = detect_device(args.device)
+    if args.diarize and pending_transcriptions:
+        console.print(f"[blue]Diarisation prevue sur:[/blue] {device}")
     model = None
     active_device = device
 

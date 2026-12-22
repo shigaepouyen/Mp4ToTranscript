@@ -391,7 +391,7 @@ Compte-rendu enrichi avec participants, resume, sujets, decisions, actions, acti
 ### Whisper
 
 - `--modele`, `--model`: repo HF du modele mlx-whisper, par exemple `mlx-community/whisper-large-v3-mlx` ou `mlx-community/whisper-medium-mlx`.
-- `--device`: ignore avec mlx-whisper, Metal est utilise automatiquement.
+- `--device`: device de la diarisation (`auto`, `cpu`, `mps`, `cuda`). Sans effet sur mlx-whisper, qui utilise toujours Metal.
 - `--langue`, `--language`: langue de l'audio, par exemple `fr`.
 - `--prompt`: contexte donne a Whisper.
 - `--temperature`: temperature de depart du decoding.
@@ -416,10 +416,44 @@ Compte-rendu enrichi avec participants, resume, sujets, decisions, actions, acti
 - `--diarize`: active la diarisation avec `pyannote.audio`.
 - `--diarization-model`: modele Hugging Face utilise pour la diarisation.
 - `--hf-token`: token Hugging Face explicite.
-- `--min-speakers`: nombre minimum d'intervenants attendu.
-- `--max-speakers`: nombre maximum d'intervenants attendu.
+- `--speakers`: nombre exact d'intervenants, s'il est connu. Active `--diarize`. Ne se combine pas avec `--min-speakers` / `--max-speakers`.
+- `--speaker-names`: noms separes par des virgules, dans l'ordre des numeros. Active `--diarize`. Fichier unique seulement.
+- `--min-speakers`: nombre minimum d'intervenants attendu. Active `--diarize`.
+- `--max-speakers`: nombre maximum d'intervenants attendu. Active `--diarize`.
 
-`--diarize` active automatiquement `--speaker-separation`.
+Donner le nombre d'intervenants est le réglage qui améliore le plus le résultat :
+sans lui, l'algorithme doit deviner combien de voix il entend, et c'est sa
+principale source d'erreur.
+
+```bash
+python3 Mp4ToTranscript.py --input reunion.m4a --speakers 3
+```
+
+`--diarize` active automatiquement `--speaker-separation` et `--word-timestamps`.
+Chaque mot reçoit son propre intervenant : un segment Whisper où deux personnes
+parlent est coupé au changement de voix, au lieu d'être attribué en bloc à la
+plus bavarde. Un mot tombé entre deux tours de parole prend l'intervenant de
+son voisin, et un mot isolé au milieu d'une phrase est rendu à celui qui parle.
+Un changement de voix à quelques mots d'une limite de phrase est recalé dessus.
+Les horodatages par mot rendent la transcription un peu plus lente.
+
+La diarisation refuse de passer sur le processeur sans accord : c'est lent et cela
+peut bloquer la machine. Ajoute `--device cpu` pour l'accepter.
+
+Pour nommer les intervenants, lance d'abord sans noms, repère qui est qui, puis
+relance **avec les mêmes réglages** en ajoutant les noms :
+
+```bash
+python3 Mp4ToTranscript.py --input reunion.m4a --speakers 3 --speaker-names "Alice,Bruno,Chloé" --overwrite
+```
+
+`"Alice,,Chloé"` garde « Intervenant 2 ». Donner deux fois le même nom réunit deux
+voix qui sont la même personne. Changer le nombre d'intervenants refait la
+diarisation : les numéros peuvent alors changer.
+
+Avec la diarisation, la transcription et les tours de parole sont gardés dans
+`~/Library/Caches/Mp4ToTranscript/cli` (modifiable avec `MP4_TRANSCRIPT_CACHE_DIR`).
+Une relance sur le même audio et les mêmes réglages les réutilise. Ce cache contient le texte en clair : supprime le dossier pour l'effacer.
 
 ### OpenAI
 
