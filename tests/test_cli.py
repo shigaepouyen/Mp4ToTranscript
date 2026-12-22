@@ -524,6 +524,28 @@ class DiarizationPreflightTests(unittest.TestCase):
         fetch.assert_not_called()
         load_model.assert_not_called()
 
+    def test_diarization_receives_torch_device_not_mlx(self) -> None:
+        for option, expected in (("mps", "mps"), ("cpu", "cpu")):
+            with self.subTest(option=option), tempfile.TemporaryDirectory() as tmp_dir:
+                source = Path(tmp_dir) / "reunion.m4a"
+                source.write_bytes(b"audio")
+                result = {"segments": [{"start": 0.0, "end": 1.0, "text": "bonjour"}]}
+                with (
+                    mock.patch.dict("os.environ", {"HF_TOKEN": "hf_test"}, clear=True),
+                    mock.patch.object(cli, "ensure_ffmpeg_available"),
+                    mock.patch.object(cli, "load_whisper_module"),
+                    mock.patch.object(cli, "estimate_total_duration_seconds", return_value=None),
+                    mock.patch.object(cli, "fetch_pyannote_pipeline"),
+                    mock.patch.object(cli, "run_whisper", return_value=result),
+                    mock.patch.object(cli, "load_pyannote_pipeline") as load_pipeline,
+                    mock.patch.object(cli, "diarization_annotation_to_spans", return_value=[]),
+                    mock.patch.object(cli, "console"),
+                ):
+                    code = cli.main(["--input", str(source), "--speakers", "2", "--device", option])
+
+                self.assertEqual(code, 0)
+                self.assertEqual(load_pipeline.call_args.args[2], expected)
+
     def test_pipeline_is_downloaded_once_and_reused(self) -> None:
         fake_pipeline_class = mock.Mock()
         fake_module = mock.Mock(Pipeline=fake_pipeline_class)

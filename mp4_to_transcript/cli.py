@@ -1762,8 +1762,10 @@ def transcribe_media_file(
 
 
 def load_whisper_model(whisper_module: Any, model_name: str, device: str) -> tuple[Any, str]:
-    # mlx_whisper loads on first transcribe call via path_or_hf_repo; no pre-load step needed
-    return model_name, "mlx"
+    # mlx_whisper loads on first transcribe call via path_or_hf_repo; no pre-load step needed.
+    # Il choisit Metal seul : `device` ne sert qu'à pyannote et doit rester un nom
+    # connu de PyTorch (« mlx » n'en est pas un et forçait la diarisation sur le CPU).
+    return model_name, device
 
 
 def release_whisper_model(model: Any, device: str) -> None:
@@ -2166,7 +2168,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--device",
         choices=("auto", "cpu", "cuda", "mps"),
         default="auto",
-        help="Ignore avec mlx-whisper (Metal utilise automatiquement sur Apple Silicon). Conserve pour compatibilite.",
+        help="Device de la diarisation (auto: GPU si disponible). Sans effet sur mlx-whisper, qui utilise toujours Metal.",
     )
     parser.add_argument(
         "--prompt",
@@ -2456,6 +2458,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
 
     if args.diarize and pending_transcriptions:
+        # A définir avant l'import de torch : une opération absente de Metal
+        # passe sur le CPU au lieu de faire échouer toute la diarisation.
+        os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
         console.print(f"[blue]Verification de l'acces au modele de diarisation:[/blue] {args.diarization_model}")
         try:
             preflight_diarization(args.diarization_model, args.hf_token)
@@ -2464,6 +2469,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 1
 
     device = detect_device(args.device)
+    if args.diarize and pending_transcriptions:
+        console.print(f"[blue]Diarisation prevue sur:[/blue] {device}")
     model = None
     active_device = device
 

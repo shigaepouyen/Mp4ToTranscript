@@ -391,7 +391,7 @@ Compte-rendu enrichi avec participants, resume, sujets, decisions, actions, acti
 ### Whisper
 
 - `--modele`, `--model`: repo HF du modele mlx-whisper, par exemple `mlx-community/whisper-large-v3-mlx` ou `mlx-community/whisper-medium-mlx`.
-- `--device`: ignore avec mlx-whisper, Metal est utilise automatiquement.
+- `--device`: device de la diarisation (`auto`, `cpu`, `mps`, `cuda`). Sans effet sur mlx-whisper, qui utilise toujours Metal.
 - `--langue`, `--language`: langue de l'audio, par exemple `fr`.
 - `--prompt`: contexte donne a Whisper.
 - `--temperature`: temperature de depart du decoding.
