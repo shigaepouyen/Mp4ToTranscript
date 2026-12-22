@@ -553,6 +553,10 @@ class SpeakerSmoothingTests(unittest.TestCase):
             pieces, [(self.A, "Il faut ranger tous les livres demain matin."), (self.B, "Je suis partant.")]
         )
 
+    def test_short_answer_is_not_swallowed(self) -> None:
+        pieces = self.assign(*self.timed("Tu as autre chose ? Non, vraiment, c'est tout.", 6))
+        self.assertEqual(pieces[1], (self.B, "vraiment, c'est tout."))
+
     def test_change_far_from_any_sentence_limit_is_kept(self) -> None:
         pieces = self.assign(*self.timed("on range tous les livres ce soir et moi je lave le sol", 7))
         self.assertEqual([len(text.split()) for _, text in pieces], [7, 6])

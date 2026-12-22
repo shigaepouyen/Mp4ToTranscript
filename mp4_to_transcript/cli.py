@@ -553,8 +553,25 @@ def snap_speaker_changes_to_sentences(words: Sequence[dict[str, Any]], speakers:
 
     Les horodatages de Whisper et de pyannote se décalent d'une fraction de
     seconde, ce qui laisse le début (ou la fin) d'une phrase chez l'autre
-    personne : « ... C'est ce que | je voulais dire. »
+    personne : « ... C'est ce que | je voulais dire. » Seul le plus petit
+    morceau de la phrase bouge ; sinon une courte réponse serait avalée.
     """
+
+    def sentence_words_before(index: int) -> int:
+        count = 0
+        while index - count > 0 and speakers[index - count - 1] == speakers[index - 1]:
+            if ends_sentence(words[index - count - 1]):
+                break
+            count += 1
+        return count
+
+    def sentence_words_after(index: int) -> int:
+        count = 0
+        while index + count < len(words) and speakers[index + count] == speakers[index]:
+            count += 1
+            if ends_sentence(words[index + count - 1]):
+                break
+        return count
 
     def movable(first: int, last: int) -> bool:
         return (
@@ -578,6 +595,7 @@ def snap_speaker_changes_to_sentences(words: Sequence[dict[str, Any]], speakers:
             first > 0
             and ends_sentence(words[first - 1])
             and all(speaker == before for speaker in speakers[first:index])
+            and index - first <= sentence_words_after(index)
             and movable(first, index - 1)
         ):
             speakers[first:index] = [after] * (index - first)
@@ -590,6 +608,7 @@ def snap_speaker_changes_to_sentences(words: Sequence[dict[str, Any]], speakers:
         if (
             ends_sentence(words[last])
             and all(speaker == after for speaker in speakers[index : last + 1])
+            and last + 1 - index < sentence_words_before(index)
             and words[index]["start"] - words[index - 1]["end"] <= MAX_ISOLATED_PAUSE_SECONDS
             and movable(index, last)
         ):
