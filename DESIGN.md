@@ -17,6 +17,11 @@ progress indicator is indeterminate while Whisper runs; no invented percentage.
 Advanced settings use a compact dedicated dialog to preserve queue and preview
 space on small Mac screens. No decorative animation.
 
+The number of speakers sits in the toolbar with the profile and language, because it
+belongs to each recording and a drop starts at once. Its current value is always
+readable there. Naming voices comes after the result, in a sheet with one field and
+one excerpt per voice; it edits the exported file and never overwrites manual changes.
+
 Long transcripts open in a separate resizable reader with zoom and full-screen
 controls. Processing shows five numbered stages, elapsed time, and a persistent
 model-cache status. Never imply a download when local model files are reused.

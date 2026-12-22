@@ -28,8 +28,10 @@ final class TranscriptionEngine {
             updateDock()
         }
     }
-    /// Share of the audio already transcribed, read from Whisper's progress bar on stderr.
+    /// Share of the audio already processed, read from the progress printed on stderr.
     private(set) var audioFraction: Double?
+    /// Step 4 covers two passes over the audio: the text, then the voices.
+    private(set) var separatingVoices = false
     private(set) var source: URL?
     private(set) var modelNotice = ""
     private(set) var startedAt: Date?
@@ -63,6 +65,8 @@ final class TranscriptionEngine {
         if let download, let total = download.total, total > 0 {
             return (1 + Double(download.downloaded) / Double(total)) / 5
         }
+        // The voices come after the text: never let the bar go backwards.
+        if step == 4, separatingVoices { return 4 / 5 }
         if step == 4, let audioFraction { return (3 + audioFraction) / 5 }
         return Double(step) / 5
     }
@@ -83,8 +87,9 @@ final class TranscriptionEngine {
 
     /// Every entry point (window, Dock icon, « Ouvrir avec », Cmd+O, Retranscrire) goes through
     /// here: one file at a time, started at once unless OpenAI needs a confirmation.
-    /// `profile` and `language` override the toolbar, for Retranscrire.
-    func submit(_ urls: [URL], profile: Profile? = nil, language: Language? = nil) {
+    /// `profile`, `language` and `speakers` override the toolbar, for Retranscrire.
+    func submit(_ urls: [URL], profile: Profile? = nil, language: Language? = nil,
+                speakers: Int? = nil) {
         guard let file = urls.first else { return }
         if isRunning {
             notice = Notice(title: "Une transcription est déjà en cours",
@@ -99,6 +104,7 @@ final class TranscriptionEngine {
             var options = JobOptions.current()
             if let profile { options.profile = profile }
             if let language { options.language = language }
+            if let speakers { options.speakers = speakers }
             if !options.sendsToOpenAI {
                 start(file, options: options)
             } else if options.apiKey.isEmpty {
@@ -126,6 +132,7 @@ final class TranscriptionEngine {
         }
         source = file
         audioFraction = nil
+        separatingVoices = false
         modelID = options.model
         modelNotice = ""
         stdoutBuffer = Data()
@@ -243,6 +250,11 @@ final class TranscriptionEngine {
               let kind = event["event"] as? String else { return }
         switch kind {
         case "status":
+            let voices = event["voices"] as? Bool ?? false
+            if voices != separatingVoices {
+                separatingVoices = voices
+                audioFraction = nil
+            }
             if (event["step"] as? Int ?? 0) > 2 { stopDownload() }
             phase = .running(step: event["step"] as? Int ?? 0,
                              title: event["text"] as? String ?? "",
@@ -260,6 +272,13 @@ final class TranscriptionEngine {
         case "done":
             let outputs = (event["outputs"] as? [String] ?? []).map { URL(filePath: $0) }
             record(.done, outputs: outputs)
+            if let entryID, let record = event["record"] as? String {
+                let speakers = (event["speakers"] as? [[String: Any]] ?? []).compactMap(Speaker.init(event:))
+                HistoryStore.shared.update(entryID) { entry in
+                    entry.speakers = speakers
+                    entry.speakerRecord = record
+                }
+            }
             if let entryID { phase = .finished(entryID) }
         case "error":
             fail(event["text"] as? String ?? "Erreur inconnue.")

@@ -43,6 +43,11 @@ struct HistoryEntry: Codable, Identifiable, Hashable {
     var language: String
     var state: State
     var message: String?
+    /// Absent from entries saved before the separation of voices.
+    var speakerCount: Int?
+    var speakers: [Speaker]?
+    /// Worker file used to write the names, see `SpeakerRenamer`.
+    var speakerRecord: String?
 
     var profileTitle: String { Profile(rawValue: profile)?.title ?? profile }
 }
@@ -77,7 +82,8 @@ final class HistoryStore {
     func begin(source: URL, options: JobOptions) -> UUID {
         let entry = HistoryEntry(id: UUID(), source: StoredFile(source), date: .now,
                                  profile: options.profile.rawValue,
-                                 language: options.language.rawValue, state: .running)
+                                 language: options.language.rawValue, state: .running,
+                                 speakerCount: options.speakers)
         entries.insert(entry, at: 0)
         entries = Array(entries.prefix(Self.limit))
         save()

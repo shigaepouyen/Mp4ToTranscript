@@ -4,6 +4,7 @@ import SwiftUI
 /// What can be done with a history entry, from the result card or the sidebar.
 struct EntryActions {
     var preview: (URL) -> Void
+    var nameSpeakers: (HistoryEntry) -> Void
     var retranscribe: (HistoryEntry) -> Void
     var remove: (Set<HistoryEntry.ID>) -> Void
 
@@ -47,6 +48,10 @@ struct ResultCard: View {
                     Button("Ouvrir", systemImage: "arrow.up.forward.app") { actions.open(primary) }
                         .keyboardShortcut(.defaultAction)
                     Button("Afficher dans le Finder", systemImage: "folder") { actions.reveal(primary) }
+                }
+                if entry.canNameSpeakers {
+                    Button("Nommer les intervenants…", systemImage: "person.2") { actions.nameSpeakers(entry) }
+                        .help("Remplacer « Intervenant 1 » par un nom dans le fichier")
                 }
                 ForEach(outputs.dropFirst(), id: \.self) { other in
                     HStack(spacing: 6) {
@@ -153,6 +158,10 @@ struct HistorySidebar: View {
         Button("Afficher dans le Finder", systemImage: "folder") {
             if let url = output ?? entry.source.resolve() { actions.reveal(url) }
         }
+        if entry.canNameSpeakers {
+            Button("Nommer les intervenants…", systemImage: "person.2") { actions.nameSpeakers(entry) }
+                .disabled(output == nil)
+        }
         Divider()
         Button("Retranscrire", systemImage: "arrow.clockwise") {
             actions.retranscribe(entry)
@@ -204,6 +213,8 @@ struct HistoryRow: View {
 }
 
 extension HistoryEntry {
+    var canNameSpeakers: Bool { state == .done && speakerRecord != nil && speakers?.isEmpty == false }
+
     /// « 1:31 · Texte nettoyé », the duration when known.
     var details: String {
         [formattedDuration, profileTitle].compactMap { $0 }.joined(separator: " · ")

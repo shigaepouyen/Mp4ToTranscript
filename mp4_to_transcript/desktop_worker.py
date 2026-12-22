@@ -5,17 +5,18 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import sys
 import tempfile
 from pathlib import Path
 
-from . import cli
+from . import cli, speakers
 
 CACHE_VERSION = 1
 
 
-def status(step: int, text: str, detail: str = "") -> None:
-    emit("status", step=step, text=text, detail=detail)
+def status(step: int, text: str, detail: str = "", **extra) -> None:
+    emit("status", step=step, text=text, detail=detail, **extra)
 
 
 def complete_model(path: Path) -> bool:
@@ -54,16 +55,29 @@ def emit(kind: str, **data) -> None:
     print(json.dumps({"event": kind, **data}, ensure_ascii=False), flush=True)
 
 
-def cache_key(source: Path, options: dict) -> str:
+def content_key(source: Path, parameters: dict) -> str:
     # Hash content, not just filename/mtime: replacing an audio must invalidate it.
     digest = hashlib.sha256()
     with source.open("rb") as stream:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
-    digest.update(json.dumps({"v": CACHE_VERSION, "model": options["model"],
-                              "language": options["language"],
-                              "prompt": options["prompt"]}, sort_keys=True).encode())
+    digest.update(json.dumps(parameters, sort_keys=True).encode())
     return digest.hexdigest()
+
+
+def cache_key(source: Path, options: dict, words: bool = False) -> str:
+    parameters = {"v": CACHE_VERSION, "model": options["model"],
+                  "language": options["language"], "prompt": options["prompt"]}
+    # Added only when needed: transcripts cached by earlier versions stay valid.
+    return content_key(source, {**parameters, "words": True} if words else parameters)
+
+
+def read_cache(path: Path) -> dict | None:
+    try:
+        result = json.loads(path.read_text())
+    except (ValueError, OSError):
+        return None
+    return result if isinstance(result, dict) and isinstance(result.get("segments"), list) else None
 
 
 def save_cache(path: Path, result: dict) -> None:
@@ -91,18 +105,95 @@ def write_unique(directory: Path, stem: str, suffix: str, text: str) -> Path:
             index += 1
 
 
-def process(source: Path, options: dict, cache_dir: Path) -> list[str]:
+def speaker_turns(source: Path, count: int, cache_dir: Path) -> list[dict]:
+    """Who speaks when. Cached, so that the numbers stay the same from one run to the next."""
+    cache = cache_dir / "speakers" / (content_key(
+        source, {"engine": speakers.ENGINE_VERSION, "count": count}) + ".json")
+    cached = read_cache(cache)
+    if cached is not None:
+        return cached["segments"]
+    status(4, "Séparation des voix", "Repérage de qui parle et quand, sur votre Mac…", voices=True)
+
+    def progress(done: float, total: float) -> None:
+        # Same shape as Whisper's progress bar: the app reads both on stderr.
+        print(f"{int(done)}/{int(total)} [voix]", file=sys.stderr, flush=True)
+
+    with contextlib.redirect_stdout(sys.stderr):
+        turns = speakers.detect_voices(source, count, progress)
+    save_cache(cache, {"segments": turns})
+    return turns
+
+
+def describe_speakers(result: dict) -> list[dict]:
+    """What the app shows to recognise each voice: its longest passage and its speaking time."""
+    voices: dict[str, dict] = {}
+    for segment in cli.group_segments_by_speaker(cli.extract_segments(result)):
+        if not segment["speaker"]:
+            continue
+        length = segment["end"] - segment["start"]
+        voice = voices.setdefault(segment["speaker"], {
+            "label": segment["speaker"], "seconds": 0.0, "start": 0.0, "excerpt": "", "longest": -1.0})
+        voice["seconds"] += length
+        if length > voice["longest"]:
+            voice.update(longest=length, start=segment["start"], excerpt=cli.shorten_text(segment["text"], 160))
+    for voice in voices.values():
+        del voice["longest"]
+    return sorted(voices.values(), key=lambda voice: int(voice["label"].split()[-1]))
+
+
+def apply_names(text: str, names: dict[str, str]) -> str:
+    """Replace « Intervenant N » by its name; also « l’intervenant N », written by OpenAI."""
+    def name(match: re.Match) -> str:
+        return names.get(f"Intervenant {match[1]}") or match[0]
+    return re.sub(r"(?:\bl[’'])?\bintervenant (\d+)\b", name, text, flags=re.IGNORECASE)
+
+
+def rename(record_path: Path, outputs: list[str], names: dict[str, str]) -> list[str]:
+    """Write the names into the exports of an earlier job, without transcribing again.
+
+    The record keeps the text as it was generated, with « Intervenant N ». An export edited
+    by hand since then is left alone: the named version is written next to it.
+    """
+    try:
+        record = json.loads(record_path.read_text())
+    except (ValueError, OSError):
+        raise RuntimeError("Le cache de cette transcription a été vidé. Relancez-la pour nommer les intervenants.") from None
+    if len(outputs) != len(record["texts"]):
+        raise RuntimeError("Un des fichiers de cette transcription est introuvable. Relancez la transcription.")
+    names = {label: " ".join(name.split()) for label, name in names.items() if name.strip()}
+    paths = []
+    for output, text in zip(map(Path, outputs), record["texts"]):
+        named = apply_names(text, names)
+        if output.read_text(encoding="utf-8") == apply_names(text, record["names"]):
+            fd, temporary = tempfile.mkstemp(dir=output.parent, prefix=".", suffix=".tmp")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                    stream.write(named)
+                os.chmod(temporary, output.stat().st_mode & 0o777)
+                os.replace(temporary, output)
+            finally:
+                Path(temporary).unlink(missing_ok=True)
+            paths.append(str(output))
+        else:
+            paths.append(str(write_unique(output.parent, output.stem, output.suffix.lstrip("."), named)))
+    save_cache(record_path, {**record, "names": names})
+    return paths
+
+
+def process(source: Path, options: dict, cache_dir: Path) -> dict:
+    """Transcribe one file; returns the content of the `done` event."""
     cli.ensure_ffmpeg_available()
+    # 0: no speakers, -1: automatic, otherwise the number of people.
+    count = int(options.get("speakers") or 0)
+    if count and count != speakers.AUTOMATIC and not 1 <= count <= speakers.MAX_SPEAKERS:
+        raise ValueError(f"Nombre d’intervenants non pris en charge : {count}")
     status(1, "Vérification du fichier", "Lecture de l’empreinte du fichier et recherche d’une transcription existante…")
-    cache = cache_dir / f"{cache_key(source, options)}.json"
-    result = None
-    if cache.exists():
-        try:
-            result = json.loads(cache.read_text())
-            if not isinstance(result, dict) or "segments" not in result:
-                result = None
-        except (ValueError, OSError):
-            pass
+    # Speakers need the time of each word; a transcript that has them also serves without speakers.
+    detailed = cache_dir / f"{cache_key(source, options, words=True)}.json"
+    cache = detailed if count else cache_dir / f"{cache_key(source, options)}.json"
+    result = read_cache(cache)
+    if result is None and not count:
+        result = read_cache(detailed)
     if result is None:
         model_path = resolve_model(options["model"])
         status(3, "Préparation du moteur", "Initialisation de Whisper et du calcul local sur le Mac…")
@@ -111,31 +202,49 @@ def process(source: Path, options: dict, cache_dir: Path) -> list[str]:
         status(4, "Transcription de l’audio", "Chargement du modèle en mémoire, puis analyse de l’audio. Cette étape peut prendre plusieurs minutes.")
         with contextlib.redirect_stdout(sys.stderr):
             result = cli.run_whisper(model_path, source, options["language"] or None,
-                                     options["prompt"] or None, 0.0, "mlx")
+                                     options["prompt"] or None, 0.0, "mlx",
+                                     word_timestamps=bool(count))
         save_cache(cache, result)
     else:
         emit("model", text="Transcription déjà en cache · aucun modèle à charger ou télécharger.")
         status(4, "Transcription réutilisée", "Le texte existant est prêt : l’analyse audio est ignorée.")
+    if count:
+        if "mlx_whisper" in sys.modules:
+            cli.free_whisper_memory()
+        result = cli.clone_result_with_segments(result)
+        result["segments"] = cli.assign_speakers_to_segments(
+            result["segments"], speaker_turns(source, count, cache_dir))
+    voices = describe_speakers(result) if count else []
     formats = ["txt", "md"] if options["format"] == "both" else [options["format"]]
     directory = Path(options["output"]) if options["output"] else source.parent / "transcripts"
-    paths = []
+    paths, texts = [], []
     for fmt in formats:
         status(5, "Création du compte rendu" if options["mode"] == "meeting-plus" else "Création du fichier texte",
                "Enrichissement du texte avec OpenAI, puis enregistrement…" if options.get("cloud") else "Mise en forme et enregistrement sur votre Mac…")
         with contextlib.redirect_stdout(sys.stderr):
             text = cli.render_transcription(result, source, options["timestamps"],
-                                            options["mode"], fmt, False,
+                                            options["mode"], fmt, bool(voices),
                                             llm_provider="openai" if options.get("cloud") else "none",
                                             openai_api_key=options.get("api_key") or None)
         paths.append(str(write_unique(directory, f"{source.stem} - {options['mode']}", fmt, text)))
-    return paths
+        texts.append(text)
+    done: dict = {"outputs": paths}
+    if voices:
+        # Read back by `rename`; one record per job, next to the cached turns.
+        fd, record = tempfile.mkstemp(dir=cache_dir / "speakers", prefix="names-", suffix=".json")
+        os.close(fd)
+        save_cache(Path(record), {"texts": texts, "names": {}})
+        done.update(speakers=voices, record=record)
+    return done
 
 
 def main() -> int:
     try:
         request = json.loads(sys.stdin.readline())
-        outputs = process(Path(request["source"]), request["options"], Path(request["cache_dir"]))
-        emit("done", outputs=outputs)
+        if request.get("action") == "rename":
+            emit("done", outputs=rename(Path(request["record"]), request["outputs"], request["names"]))
+        else:
+            emit("done", **process(Path(request["source"]), request["options"], Path(request["cache_dir"])))
         return 0
     except Exception as exc:
         import traceback

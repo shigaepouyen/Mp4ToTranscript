@@ -13,7 +13,7 @@ struct Mp4ToTranscriptApp: App {
         Window("Mp4ToTranscript", id: "main") {
             ContentView(engine: .shared, history: .shared)
         }
-        .defaultSize(width: 520, height: 340)
+        .defaultSize(width: 600, height: 340)
         .windowResizability(.contentMinSize)
         .windowToolbarStyle(.unified)
         .commands { TranscriptionCommands(engine: .shared) }
