@@ -78,6 +78,14 @@ SHORT_REPLY_WORDS = frozenset(
     "oui ouais ouaip non nan si ok okay d'accord voilà exactement exact carrément ah oh hum hmm mmh "
     "bah merci super parfait bien yes yeah yep no right sure".split()
 )
+# Mots qui ne forment jamais une réplique à eux seuls : isolés au milieu de la
+# parole de quelqu'un, ils lui reviennent même après une pause.
+CONNECTOR_WORDS = frozenset(
+    "et ou mais donc or car que qui parce puis on je tu il elle ils elles nous vous le la les un une des du de "
+    "à au aux en ce cet cette ces là c'est est a and or but so the an of to i it".split()
+)
+MAX_BOUNDARY_WORDS = 3
+MAX_BOUNDARY_SECONDS = 1.5
 MACOS_MALLOC_ENV_VARS = (
     "MallocStackLogging",
     "MallocStackLoggingNoCompact",
@@ -528,16 +536,72 @@ def resolve_word_speakers(
     return [speaker or fallback_speaker for speaker in speakers]
 
 
+def normalize_tokens(text: str) -> list[str]:
+    return [token.strip(".,;:!?…\"«»").lower().replace("’", "'") for token in text.split()]
+
+
 def is_short_reply(text: str) -> bool:
-    tokens = [token.strip(".,;:!?…\"«»").lower().replace("’", "'") for token in text.split()]
-    return any(token in SHORT_REPLY_WORDS for token in tokens)
+    return any(token in SHORT_REPLY_WORDS for token in normalize_tokens(text))
+
+
+def ends_sentence(word: dict[str, Any]) -> bool:
+    return word["word"].rstrip(" \"»").endswith((".", "?", "!", "…"))
+
+
+def snap_speaker_changes_to_sentences(words: Sequence[dict[str, Any]], speakers: list[str | None]) -> None:
+    """Déplace un changement de voix de quelques mots jusqu'à la limite de phrase.
+
+    Les horodatages de Whisper et de pyannote se décalent d'une fraction de
+    seconde, ce qui laisse le début (ou la fin) d'une phrase chez l'autre
+    personne : « ... C'est ce que | je voulais dire. »
+    """
+
+    def movable(first: int, last: int) -> bool:
+        return (
+            words[last]["end"] - words[first]["start"] <= MAX_BOUNDARY_SECONDS
+            and not is_short_reply("".join(word["word"] for word in words[first : last + 1]))
+        )
+
+    for index in range(1, len(words)):
+        before, after = speakers[index - 1], speakers[index]
+        # Une majuscule annonce une nouvelle phrase : la coupure est déjà bonne.
+        if before is None or after is None or before == after or words[index]["word"].strip()[:1].isupper():
+            continue
+        if ends_sentence(words[index - 1]):
+            continue
+
+        # Début de phrase resté chez la personne précédente.
+        first = index - 1
+        while first > 0 and index - first < MAX_BOUNDARY_WORDS and not ends_sentence(words[first - 1]):
+            first -= 1
+        if (
+            first > 0
+            and ends_sentence(words[first - 1])
+            and all(speaker == before for speaker in speakers[first:index])
+            and movable(first, index - 1)
+        ):
+            speakers[first:index] = [after] * (index - first)
+            continue
+
+        # Fin de phrase partie chez la personne suivante.
+        last = index
+        while last + 1 < len(words) and last - index + 1 < MAX_BOUNDARY_WORDS and not ends_sentence(words[last]):
+            last += 1
+        if (
+            ends_sentence(words[last])
+            and all(speaker == after for speaker in speakers[index : last + 1])
+            and words[index]["start"] - words[index - 1]["end"] <= MAX_ISOLATED_PAUSE_SECONDS
+            and movable(index, last)
+        ):
+            speakers[index : last + 1] = [before] * (last + 1 - index)
 
 
 def absorb_isolated_words(words: Sequence[dict[str, Any]], speakers: list[str | None]) -> None:
     """Rend à son voisin un ou deux mots arrachés au milieu de sa phrase.
 
     Ne touche ni aux vraies réponses courtes (« oui », « d'accord »), ni aux
-    mots séparés du reste par une pause, qui peuvent venir de l'autre personne.
+    mots séparés du reste par une pause, qui peuvent venir de l'autre personne,
+    sauf les mots de liaison (« et », « donc »), qui ne sont jamais une réplique.
     """
     start = 0
     while start < len(words):
@@ -550,12 +614,16 @@ def absorb_isolated_words(words: Sequence[dict[str, Any]], speakers: list[str | 
             and speakers[start - 1] is not None
             and speakers[start - 1] == speakers[end]
             and end - start <= MAX_ISOLATED_WORDS
-            and words[end - 1]["end"] - words[start]["start"] <= MAX_ISOLATED_SECONDS
-            and words[start]["start"] - words[start - 1]["end"] <= MAX_ISOLATED_PAUSE_SECONDS
-            and words[end]["start"] - words[end - 1]["end"] <= MAX_ISOLATED_PAUSE_SECONDS
-            and not is_short_reply("".join(word["word"] for word in words[start:end]))
         ):
-            speakers[start:end] = [speakers[end]] * (end - start)
+            text = "".join(word["word"] for word in words[start:end])
+            only_connectors = all(token in CONNECTOR_WORDS for token in normalize_tokens(text))
+            fluent = (
+                words[end - 1]["end"] - words[start]["start"] <= MAX_ISOLATED_SECONDS
+                and words[start]["start"] - words[start - 1]["end"] <= MAX_ISOLATED_PAUSE_SECONDS
+                and words[end]["start"] - words[end - 1]["end"] <= MAX_ISOLATED_PAUSE_SECONDS
+            )
+            if only_connectors or (fluent and not is_short_reply(text)):
+                speakers[start:end] = [speakers[end]] * (end - start)
         start = end
 
 
@@ -627,6 +695,10 @@ def assign_speakers_to_segments(
             words or [{"word": str(segment.get("text", "")), "start": start, "end": float(segment.get("end", start))}]
         )
     flat_speakers = [speaker for speakers in segment_speakers for speaker in speakers]
+    # Rendre les mots isolés d'abord, sinon le recalage attirerait vers eux la
+    # fin de la phrase ; puis de nouveau, car il peut laisser d'autres restes.
+    absorb_isolated_words(flat_words, flat_speakers)
+    snap_speaker_changes_to_sentences(flat_words, flat_speakers)
     absorb_isolated_words(flat_words, flat_speakers)
 
     assigned_segments: list[dict[str, Any]] = []

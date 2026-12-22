@@ -433,6 +433,7 @@ Chaque mot reçoit son propre intervenant : un segment Whisper où deux personne
 parlent est coupé au changement de voix, au lieu d'être attribué en bloc à la
 plus bavarde. Un mot tombé entre deux tours de parole prend l'intervenant de
 son voisin, et un mot isolé au milieu d'une phrase est rendu à celui qui parle.
+Un changement de voix à quelques mots d'une limite de phrase est recalé dessus.
 Les horodatages par mot rendent la transcription un peu plus lente.
 
 La diarisation refuse de passer sur le processeur sans accord : c'est lent et cela

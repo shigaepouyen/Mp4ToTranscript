@@ -502,10 +502,10 @@ class SpeakerSmoothingTests(unittest.TestCase):
 
     def test_word_torn_from_sentence_returns_to_speaker(self) -> None:
         pieces = self.assign(
-            [(" un", 0.0, 0.2), (" SE", 0.2, 0.6), (" et", 0.6, 0.8), (" CSM", 0.8, 1.2), (" et", 1.2, 1.4), (" pas", 1.4, 1.8)],
+            [(" un", 0.0, 0.2), (" thé", 0.2, 0.6), (" et", 0.6, 0.8), (" gâteau", 0.8, 1.2), (" et", 1.2, 1.4), (" pas", 1.4, 1.8)],
             [(0.0, 0.8, self.B), (0.8, 1.2, self.A), (1.2, 2.0, self.B)],
         )
-        self.assertEqual(pieces, [(self.B, "un SE et CSM et pas")])
+        self.assertEqual(pieces, [(self.B, "un thé et gâteau et pas")])
 
     def test_isolated_word_is_absorbed_across_whisper_segments(self) -> None:
         def segment(word: str, start: float, end: float) -> dict:
@@ -536,6 +536,46 @@ class SpeakerSmoothingTests(unittest.TestCase):
             [(0.0, 0.4, self.A), (1.2, 1.6, self.B), (2.4, 2.8, self.A)],
         )
         self.assertEqual(len(pieces), 3)
+
+    def timed(self, text: str, change_after: int) -> tuple[list, list]:
+        """Mots réguliers de 0,3 s, avec un changement de voix après N mots."""
+        words = [(f" {word}", index * 0.3, index * 0.3 + 0.3) for index, word in enumerate(text.split())]
+        middle = change_after * 0.3
+        return words, [(0.0, middle, self.A), (middle, len(words) * 0.3, self.B)]
+
+    def test_late_change_moves_back_to_sentence_start(self) -> None:
+        pieces = self.assign(*self.timed("On range les livres. C'est ce que je voulais dire.", 7))
+        self.assertEqual(pieces, [(self.A, "On range les livres."), (self.B, "C'est ce que je voulais dire.")])
+
+    def test_early_change_moves_forward_to_sentence_end(self) -> None:
+        pieces = self.assign(*self.timed("Il faut ranger tous les livres demain matin. Je suis partant.", 6))
+        self.assertEqual(
+            pieces, [(self.A, "Il faut ranger tous les livres demain matin."), (self.B, "Je suis partant.")]
+        )
+
+    def test_change_far_from_any_sentence_limit_is_kept(self) -> None:
+        pieces = self.assign(*self.timed("on range tous les livres ce soir et moi je lave le sol", 7))
+        self.assertEqual([len(text.split()) for _, text in pieces], [7, 6])
+
+    def test_reply_before_a_change_is_not_moved(self) -> None:
+        pieces = self.assign(*self.timed("On range les livres. Oui, il faut le faire.", 5))
+        self.assertEqual(pieces[0], (self.A, "On range les livres. Oui,"))
+
+    def test_interruption_with_new_sentence_is_kept(self) -> None:
+        pieces = self.assign(*self.timed("Il faut ranger tous les Quelle idée. On verra bien.", 5))
+        self.assertEqual(pieces[0], (self.A, "Il faut ranger tous les"))
+
+    def test_lone_connector_returns_even_after_a_pause(self) -> None:
+        pieces = self.assign(
+            [(" livres", 0.0, 0.4), (" et", 1.5, 3.9), (" puis", 4.0, 4.3)],
+            [(0.0, 0.4, self.A), (1.5, 3.9, self.B), (4.0, 4.3, self.A)],
+        )
+        self.assertEqual(pieces, [(self.A, "livres et puis")])
+
+    def test_isolated_word_does_not_attract_end_of_sentence(self) -> None:
+        words, _ = self.timed("on range tous ces livres, en fait. On verra.", 0)
+        pieces = self.assign(words, [(0.0, 0.9, self.A), (0.9, 1.2, self.B), (1.2, 3.0, self.A)])
+        self.assertEqual(pieces, [(self.A, "on range tous ces livres, en fait. On verra.")])
 
     def test_apostrophe_never_splits_a_word(self) -> None:
         pieces = self.assign(
