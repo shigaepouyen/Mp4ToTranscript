@@ -709,6 +709,33 @@ class DiarizationPreflightTests(unittest.TestCase):
                 self.assertEqual(cli.main([*command, "--langue", "en", "--overwrite"]), 0)
                 self.assertEqual(whisper.call_count, 2)
 
+    def test_names_reach_the_written_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            source, output = Path(tmp_dir) / "reunion.m4a", Path(tmp_dir) / "sortie.txt"
+            source.write_bytes(b"audio")
+            with (
+                mock.patch.dict("os.environ", {"HF_TOKEN": "hf_test", "MP4_TRANSCRIPT_CACHE_DIR": tmp_dir}, clear=True),
+                mock.patch.object(cli, "ensure_ffmpeg_available"),
+                mock.patch.object(cli, "load_whisper_module"),
+                mock.patch.object(cli, "estimate_total_duration_seconds", return_value=None),
+                mock.patch.object(cli, "probe_duration_seconds", return_value=None),
+                mock.patch.object(cli, "preflight_diarization"),
+                mock.patch.object(cli, "load_pyannote_pipeline"),
+                mock.patch.object(cli, "load_audio_for_diarization"),
+                mock.patch.object(
+                    cli,
+                    "diarization_annotation_to_spans",
+                    return_value=[{"start": 0.0, "end": 1.0, "speaker": "Intervenant 1"}],
+                ),
+                mock.patch.object(
+                    cli, "run_whisper", return_value={"segments": [{"start": 0.0, "end": 1.0, "text": "bonjour"}]}
+                ),
+                mock.patch.object(cli, "console"),
+            ):
+                code = cli.main(["--input", str(source), "--output", str(output), "--speaker-names", "Alice"])
+            self.assertEqual(code, 0)
+            self.assertEqual(output.read_text(encoding="utf-8").strip(), "Alice: bonjour")
+
     def test_free_whisper_memory_drops_model(self) -> None:
         holder = mock.Mock(model="modele", model_path="chemin")
         module = mock.Mock(ModelHolder=holder)
@@ -747,10 +774,37 @@ class DiarizationPreflightTests(unittest.TestCase):
             mock.patch.object(cli, "load_audio_for_diarization"),
             mock.patch.object(cli, "console") as console,
         ):
-            enriched = cli.apply_speaker_diarization(result, Path("/tmp/a.m4a"), "m", "t", "cpu", None, None)
+            enriched = self.diarize_in_temporary_cache(result, runs=1)
 
         self.assertEqual(enriched["segments"], result["segments"])
-        console.print.assert_called_once()
+        self.assertIn("Aucune voix", str(console.print.call_args_list))
+
+    def diarize_in_temporary_cache(self, result: dict, runs: int) -> dict:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            source = Path(tmp_dir) / "a.m4a"
+            source.write_bytes(b"audio")
+            with mock.patch.dict("os.environ", {"MP4_TRANSCRIPT_CACHE_DIR": tmp_dir + "/cache"}):
+                for _ in range(runs):
+                    enriched = cli.apply_speaker_diarization(result, source, "m", "t", "cpu", 2, 2)
+        return enriched
+
+    def test_speaker_numbers_are_reused_between_runs(self) -> None:
+        spans = [{"start": 0.0, "end": 1.0, "speaker": "Intervenant 1"}]
+        result = {"segments": [{"start": 0.0, "end": 1.0, "text": "bonjour"}]}
+        with (
+            mock.patch.object(cli, "load_pyannote_pipeline") as load_pipeline,
+            mock.patch.object(cli, "load_audio_for_diarization"),
+            mock.patch.object(cli, "diarization_annotation_to_spans", return_value=spans),
+            mock.patch.object(cli, "console"),
+        ):
+            enriched = self.diarize_in_temporary_cache(result, runs=2)
+
+        load_pipeline.return_value.assert_called_once()
+        self.assertEqual(enriched["segments"][0]["speaker"], "Intervenant 1")
+
+    def test_speaker_names_are_refused_on_a_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir, mock.patch.object(cli, "console"):
+            self.assertEqual(cli.main(["--input", tmp_dir, "--speaker-names", "Alice"]), 1)
 
     def test_pipeline_is_downloaded_once_and_reused(self) -> None:
         fake_pipeline_class = mock.Mock()
@@ -761,6 +815,43 @@ class DiarizationPreflightTests(unittest.TestCase):
 
         self.assertIs(first, second)
         fake_pipeline_class.from_pretrained.assert_called_once_with("org/modele", token="hf_test")
+
+
+class SpeakerNamesTests(unittest.TestCase):
+    def result(self) -> dict:
+        return {
+            "segments": [
+                {"start": float(index), "end": index + 1.0, "text": text, "speaker": f"Intervenant {number}"}
+                for index, (number, text) in enumerate([(1, "bonjour"), (2, "salut"), (3, "coucou")])
+            ]
+        }
+
+    def render(self, names: list[str]) -> str:
+        return render_transcript_text(
+            cli.rename_speakers(self.result(), names), include_timestamps=False, speaker_separation=True
+        )
+
+    def test_names_replace_numbers_in_rendered_text(self) -> None:
+        self.assertEqual(self.render(["Alice", "Bruno", "Chloé"]), "Alice: bonjour\nBruno: salut\nChloé: coucou")
+
+    def test_empty_name_keeps_number(self) -> None:
+        self.assertEqual(self.render(["Alice", "", "Chloé"]), "Alice: bonjour\nIntervenant 2: salut\nChloé: coucou")
+
+    def test_same_name_twice_merges_two_voices(self) -> None:
+        self.assertEqual(self.render(["Alice", "Alice", "Chloé"]), "Alice: bonjour salut\nChloé: coucou")
+
+    def test_unused_name_is_reported(self) -> None:
+        with mock.patch.object(cli, "console") as console:
+            self.render(["Alice", "Bruno", "Chloé", "David"])
+        self.assertIn("David", console.print.call_args.args[0])
+
+    def test_parse_args_speaker_names(self) -> None:
+        args = parse_args(["--input", "/tmp/meeting.m4a", "--speaker-names", " Alice , ,Chloé"])
+        self.assertEqual(args.speaker_names, ["Alice", "", "Chloé"])
+        self.assertTrue(args.diarize)
+        self.assertEqual(parse_args(["--input", "/tmp/meeting.m4a"]).speaker_names, [])
+        with mock.patch("sys.stderr"), self.assertRaises(SystemExit):
+            parse_args(["--input", "/tmp/meeting.m4a", "--speaker-names", " , "])
 
 
 class ArgParsingTests(unittest.TestCase):

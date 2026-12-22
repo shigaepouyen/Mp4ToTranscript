@@ -417,6 +417,7 @@ Compte-rendu enrichi avec participants, resume, sujets, decisions, actions, acti
 - `--diarization-model`: modele Hugging Face utilise pour la diarisation.
 - `--hf-token`: token Hugging Face explicite.
 - `--speakers`: nombre exact d'intervenants, s'il est connu. Active `--diarize`. Ne se combine pas avec `--min-speakers` / `--max-speakers`.
+- `--speaker-names`: noms separes par des virgules, dans l'ordre des numeros. Active `--diarize`. Fichier unique seulement.
 - `--min-speakers`: nombre minimum d'intervenants attendu. Active `--diarize`.
 - `--max-speakers`: nombre maximum d'intervenants attendu. Active `--diarize`.
 
@@ -439,10 +440,20 @@ Les horodatages par mot rendent la transcription un peu plus lente.
 La diarisation refuse de passer sur le processeur sans accord : c'est lent et cela
 peut bloquer la machine. Ajoute `--device cpu` pour l'accepter.
 
-Avec la diarisation, la transcription est gardée dans
+Pour nommer les intervenants, lance d'abord sans noms, repère qui est qui, puis
+relance **avec les mêmes réglages** en ajoutant les noms :
+
+```bash
+python3 Mp4ToTranscript.py --input reunion.m4a --speakers 3 --speaker-names "Alice,Bruno,Chloé" --overwrite
+```
+
+`"Alice,,Chloé"` garde « Intervenant 2 ». Donner deux fois le même nom réunit deux
+voix qui sont la même personne. Changer le nombre d'intervenants refait la
+diarisation : les numéros peuvent alors changer.
+
+Avec la diarisation, la transcription et les tours de parole sont gardés dans
 `~/Library/Caches/Mp4ToTranscript/cli` (modifiable avec `MP4_TRANSCRIPT_CACHE_DIR`).
-Une relance sur le même audio et les mêmes réglages reprend directement à la
-diarisation. Ce cache contient le texte en clair : supprime le dossier pour l'effacer.
+Une relance sur le même audio et les mêmes réglages les réutilise. Ce cache contient le texte en clair : supprime le dossier pour l'effacer.
 
 ### OpenAI
 

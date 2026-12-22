@@ -743,6 +743,43 @@ def load_audio_for_diarization(file_path: Path) -> dict[str, Any]:
     return {"waveform": waveform, "sample_rate": DIARIZATION_SAMPLE_RATE, "uri": file_path.stem}
 
 
+def detect_speaker_spans(
+    file_path: Path,
+    diarization_model: str,
+    diarization_token: str,
+    device: str,
+    min_speakers: int | None,
+    max_speakers: int | None,
+) -> list[dict[str, Any]]:
+    """Tours de parole du fichier, gardés en cache d'un lancement à l'autre.
+
+    Sans cache, pyannote pourrait numéroter les voix autrement à chaque
+    lancement et les noms donnés tomberaient sur les mauvaises personnes.
+    """
+    options = build_diarization_options(min_speakers=min_speakers, max_speakers=max_speakers)
+    cache_file = transcript_cache_path(file_path, {"diarization_model": diarization_model, **options})
+    cached = read_cached_transcript(cache_file)
+    if cached is not None:
+        console.print("[blue]Diarisation deja en cache:[/blue] memes numeros d'intervenants.")
+        return cached["segments"]
+
+    console.print("[blue]Diarisation en cours...[/blue]")
+    diarization_pipeline = load_pyannote_pipeline(diarization_model, diarization_token, device)
+    diarization_result = diarization_pipeline(load_audio_for_diarization(file_path), **options)
+    # Comparer à None : une annotation vide est « fausse » sans être absente.
+    annotation = getattr(diarization_result, "exclusive_speaker_diarization", None)
+    if annotation is None:
+        annotation = getattr(diarization_result, "speaker_diarization", None)
+    if annotation is None:
+        annotation = diarization_result
+    speaker_spans = diarization_annotation_to_spans(annotation)
+    if speaker_spans:
+        write_cached_transcript(cache_file, {"segments": speaker_spans})
+    else:
+        console.print("[yellow]Aucune voix detectee par la diarisation : texte ecrit sans intervenants.[/yellow]")
+    return speaker_spans
+
+
 def apply_speaker_diarization(
     result: dict[str, Any],
     file_path: Path,
@@ -752,23 +789,30 @@ def apply_speaker_diarization(
     min_speakers: int | None,
     max_speakers: int | None,
 ) -> dict[str, Any]:
-    diarization_pipeline = load_pyannote_pipeline(diarization_model, diarization_token, device)
-    diarization_result = diarization_pipeline(
-        load_audio_for_diarization(file_path),
-        **build_diarization_options(min_speakers=min_speakers, max_speakers=max_speakers),
+    speaker_spans = detect_speaker_spans(
+        file_path, diarization_model, diarization_token, device, min_speakers, max_speakers
     )
-    # Comparer à None : une annotation vide est « fausse » sans être absente.
-    annotation = getattr(diarization_result, "exclusive_speaker_diarization", None)
-    if annotation is None:
-        annotation = getattr(diarization_result, "speaker_diarization", None)
-    if annotation is None:
-        annotation = diarization_result
-    speaker_spans = diarization_annotation_to_spans(annotation)
-    if not speaker_spans:
-        console.print("[yellow]Aucune voix detectee par la diarisation : texte ecrit sans intervenants.[/yellow]")
     enriched_result = clone_result_with_segments(result)
     enriched_result["segments"] = assign_speakers_to_segments(enriched_result.get("segments") or [], speaker_spans)
     return enriched_result
+
+
+def rename_speakers(result: dict[str, Any], speaker_names: Sequence[str]) -> dict[str, Any]:
+    """Remplace « Intervenant N » par le N-ième nom ; un nom vide garde le numéro."""
+    names = {f"Intervenant {index}": name for index, name in enumerate(speaker_names, start=1) if name}
+    if not names:
+        return result
+
+    renamed = clone_result_with_segments(result)
+    detected = set(collect_detected_speakers(renamed["segments"]))
+    for label, name in names.items():
+        if label not in detected:
+            console.print(f"[yellow]Nom inutilise:[/yellow] {name} ({label} n'existe pas dans ce fichier).")
+    for segment in renamed["segments"]:
+        speaker = segment.get("speaker")
+        if speaker in names:
+            segment["speaker"] = names[speaker]
+    return renamed
 
 
 def group_segments_by_speaker(segments: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1822,7 +1866,7 @@ def run_whisper(
     return mlx_whisper.transcribe(str(file_path), path_or_hf_repo=model, **options)  # type: ignore[no-any-return]
 
 
-def diarization_transcript_cache_path(file_path: Path, options: dict[str, Any]) -> Path:
+def transcript_cache_path(file_path: Path, options: dict[str, Any]) -> Path:
     digest = hashlib.sha256()
     with file_path.open("rb") as stream:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
@@ -1847,7 +1891,7 @@ def write_cached_transcript(cache_file: Path, result: dict[str, Any]) -> None:
         save_cache(cache_file, result)
     except Exception as exc:
         # Le cache est un filet de sécurité : son échec ne doit rien bloquer.
-        console.print(f"[yellow]Transcription non mise en cache:[/yellow] {exc}")
+        console.print(f"[yellow]Mise en cache impossible:[/yellow] {exc}")
 
 
 def free_whisper_memory() -> None:
@@ -1888,6 +1932,7 @@ def transcribe_source(
     diarization_token: str | None,
     min_speakers: int | None,
     max_speakers: int | None,
+    speaker_names: Sequence[str],
 ) -> dict[str, Any]:
     def transcribe() -> dict[str, Any]:
         return run_whisper(
@@ -1912,7 +1957,7 @@ def transcribe_source(
 
     # La diarisation peut échouer ou être interrompue : la transcription est
     # gardée pour qu'une relance ne repasse pas par Whisper.
-    cache_file = diarization_transcript_cache_path(
+    cache_file = transcript_cache_path(
         file_path,
         {
             "model": model,
@@ -1937,10 +1982,9 @@ def transcribe_source(
     else:
         console.print("[blue]Transcription deja en cache:[/blue] reprise directe a la diarisation.")
 
-    console.print("[blue]Diarisation en cours...[/blue]")
     token = require_huggingface_token(diarization_token)
 
-    return apply_speaker_diarization(
+    diarized = apply_speaker_diarization(
         result=result,
         file_path=file_path,
         diarization_model=diarization_model,
@@ -1949,6 +1993,7 @@ def transcribe_source(
         min_speakers=min_speakers,
         max_speakers=max_speakers,
     )
+    return rename_speakers(diarized, speaker_names)
 
 
 def render_transcription(
@@ -2003,6 +2048,7 @@ def transcribe_media_file(
     diarization_token: str | None,
     min_speakers: int | None,
     max_speakers: int | None,
+    speaker_names: Sequence[str],
     llm_provider: str,
     llm_model: str,
     openai_api_key: str | None,
@@ -2027,6 +2073,7 @@ def transcribe_media_file(
         diarization_token=diarization_token,
         min_speakers=min_speakers,
         max_speakers=max_speakers,
+        speaker_names=speaker_names,
     )
     return render_transcription(
         result,
@@ -2080,6 +2127,7 @@ def transcribe_to_output(
     diarization_token: str | None,
     min_speakers: int | None,
     max_speakers: int | None,
+    speaker_names: Sequence[str],
     llm_provider: str,
     llm_model: str,
     openai_api_key: str | None,
@@ -2111,6 +2159,7 @@ def transcribe_to_output(
             diarization_token=diarization_token,
             min_speakers=min_speakers,
             max_speakers=max_speakers,
+            speaker_names=speaker_names,
         )
         if not txt_skip:
             txt_text = render_transcription(
@@ -2167,6 +2216,7 @@ def transcribe_to_output(
         diarization_token=diarization_token,
         min_speakers=min_speakers,
         max_speakers=max_speakers,
+        speaker_names=speaker_names,
         llm_provider=llm_provider,
         llm_model=llm_model,
         openai_api_key=openai_api_key,
@@ -2230,6 +2280,7 @@ def transcribe_single_file(model: Any, input_file: Path, output_file: Path, args
         diarization_token=args.hf_token,
         min_speakers=args.min_speakers,
         max_speakers=args.max_speakers,
+        speaker_names=args.speaker_names,
         llm_provider=args.llm_provider,
         llm_model=args.llm_model,
         openai_api_key=args.openai_api_key,
@@ -2312,6 +2363,7 @@ def transcribe_directory(
                         diarization_token=args.hf_token,
                         min_speakers=args.min_speakers,
                         max_speakers=args.max_speakers,
+                        speaker_names=args.speaker_names,
                         llm_provider=args.llm_provider,
                         llm_model=args.llm_model,
                         openai_api_key=args.openai_api_key,
@@ -2366,6 +2418,7 @@ def transcribe_directory(
                     diarization_token=args.hf_token,
                     min_speakers=args.min_speakers,
                     max_speakers=args.max_speakers,
+                    speaker_names=args.speaker_names,
                     llm_provider=args.llm_provider,
                     llm_model=args.llm_model,
                     openai_api_key=args.openai_api_key,
@@ -2564,6 +2617,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Nombre exact d'intervenants, s'il est connu. Active --diarize. Equivaut a --min-speakers N --max-speakers N.",
     )
     parser.add_argument(
+        "--speaker-names",
+        default=None,
+        help=(
+            "Noms separes par des virgules, dans l'ordre des numeros: \"Alice,Bruno\" nomme Intervenant 1 et 2. "
+            "Laisse un nom vide pour garder le numero. Active --diarize. Fichier unique seulement."
+        ),
+    )
+    parser.add_argument(
         "--min-speakers",
         type=int,
         default=None,
@@ -2671,6 +2732,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         # l'ignorer en silence produirait un texte sans aucun intervenant.
         args.diarize = True
 
+    if args.speaker_names is None:
+        args.speaker_names = []
+    else:
+        args.speaker_names = [normalize_transcript_text(name) for name in args.speaker_names.split(",")]
+        if not any(args.speaker_names):
+            parser.error("--speaker-names doit contenir au moins un nom.")
+        args.diarize = True
+
     if args.output:
         output_path = Path(args.output).expanduser()
         if is_supported_output_path(output_path) and output_path.suffix.lower() != OUTPUT_SUFFIXES[args.format]:
@@ -2703,6 +2772,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 1
 
     input_path = Path(args.input).expanduser()
+
+    if args.speaker_names and input_path.is_dir():
+        # Les numéros sont propres à chaque fichier : les mêmes noms seraient faux ailleurs.
+        console.print("[bold red]Erreur:[/bold red] --speaker-names s'utilise sur un seul fichier, pas sur un dossier.")
+        return 1
 
     try:
         ensure_ffmpeg_available()
