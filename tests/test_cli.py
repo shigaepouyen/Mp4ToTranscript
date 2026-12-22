@@ -608,6 +608,7 @@ class DiarizationPreflightTests(unittest.TestCase):
                     mock.patch.object(cli, "fetch_pyannote_pipeline"),
                     mock.patch.object(cli, "run_whisper", return_value=result),
                     mock.patch.object(cli, "load_pyannote_pipeline") as load_pipeline,
+                    mock.patch.object(cli, "load_audio_for_diarization") as load_audio,
                     mock.patch.object(cli, "diarization_annotation_to_spans", return_value=[]),
                     mock.patch.object(cli, "console"),
                 ):
@@ -615,6 +616,8 @@ class DiarizationPreflightTests(unittest.TestCase):
 
                 self.assertEqual(code, 0)
                 self.assertEqual(load_pipeline.call_args.args[2], expected)
+                # pyannote reçoit l'audio décodé, jamais le chemin du fichier.
+                self.assertIs(load_pipeline.return_value.call_args.args[0], load_audio.return_value)
 
     def test_no_silent_cpu_fallback(self) -> None:
         with (
@@ -677,6 +680,15 @@ class DiarizationPreflightTests(unittest.TestCase):
         self.assertIsNone(holder.model_path)
         core.clear_cache.assert_called_once_with()
 
+    def test_unreadable_audio_reports_ffmpeg_error(self) -> None:
+        failed = mock.Mock(returncode=1, stdout=b"", stderr=b"Invalid data")
+        with (
+            mock.patch.dict("sys.modules", {"torch": mock.Mock()}),
+            mock.patch.object(cli.subprocess, "run", return_value=failed),
+            self.assertRaisesRegex(RuntimeError, "Invalid data"),
+        ):
+            cli.load_audio_for_diarization(Path("/tmp/a.m4a"))
+
     def test_empty_diarization_warns_and_keeps_text(self) -> None:
         class EmptyAnnotation:
             def __bool__(self) -> bool:
@@ -692,6 +704,7 @@ class DiarizationPreflightTests(unittest.TestCase):
         result = {"segments": [{"start": 0.0, "end": 1.0, "text": "bonjour"}]}
         with (
             mock.patch.object(cli, "load_pyannote_pipeline", return_value=lambda *_, **__: Output()),
+            mock.patch.object(cli, "load_audio_for_diarization"),
             mock.patch.object(cli, "console") as console,
         ):
             enriched = cli.apply_speaker_diarization(result, Path("/tmp/a.m4a"), "m", "t", "cpu", None, None)

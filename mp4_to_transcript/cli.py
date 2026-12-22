@@ -69,6 +69,7 @@ WORD_REPETITION_RE = re.compile(r"\b(\w{3,})\s+\1\b", re.IGNORECASE)
 SPACE_BEFORE_PUNCTUATION_RE = re.compile(r"\s+([,;:.!?])")
 MISSING_SPACE_AFTER_PUNCTUATION_RE = re.compile(r"([,;:.!?])(?=[^\s,;:.!?])")
 SPEAKER_TOKEN_RE = re.compile(r"(?i)^(speaker|spk|intervenant)[ _-]?0*(\d+)$")
+DIARIZATION_SAMPLE_RATE = 16000
 MAX_SPEAKER_GAP_SECONDS = 1.0
 MAX_ISOLATED_WORDS = 2
 MAX_ISOLATED_SECONDS = 1.0
@@ -645,6 +646,31 @@ def assign_speakers_to_segments(
     return assigned_segments
 
 
+def load_audio_for_diarization(file_path: Path) -> dict[str, Any]:
+    """Décode l'audio en mémoire (mono, 16 kHz) au format attendu par pyannote.
+
+    Lu directement depuis un fichier, l'audio fait échouer pyannote dès que la
+    durée de l'en-tête dépasse un peu l'audio réel, ce qui arrive avec des m4a.
+    """
+    import torch
+
+    process = subprocess.run(
+        [
+            "ffmpeg", "-nostdin", "-v", "error", "-i", str(file_path),
+            "-vn", "-ac", "1", "-ar", str(DIARIZATION_SAMPLE_RATE), "-f", "f32le", "-",
+        ],
+        capture_output=True,
+        env=clean_macos_malloc_environment(),
+        check=False,
+    )
+    if process.returncode != 0 or not process.stdout:
+        detail = process.stderr.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(f"Lecture de l'audio impossible pour la diarisation: {detail or 'aucun son trouve'}")
+
+    waveform = torch.frombuffer(bytearray(process.stdout), dtype=torch.float32).unsqueeze(0)
+    return {"waveform": waveform, "sample_rate": DIARIZATION_SAMPLE_RATE, "uri": file_path.stem}
+
+
 def apply_speaker_diarization(
     result: dict[str, Any],
     file_path: Path,
@@ -656,7 +682,7 @@ def apply_speaker_diarization(
 ) -> dict[str, Any]:
     diarization_pipeline = load_pyannote_pipeline(diarization_model, diarization_token, device)
     diarization_result = diarization_pipeline(
-        str(file_path),
+        load_audio_for_diarization(file_path),
         **build_diarization_options(min_speakers=min_speakers, max_speakers=max_speakers),
     )
     # Comparer à None : une annotation vide est « fausse » sans être absente.
