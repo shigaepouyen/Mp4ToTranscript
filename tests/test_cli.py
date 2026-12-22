@@ -546,6 +546,28 @@ class DiarizationPreflightTests(unittest.TestCase):
                 self.assertEqual(code, 0)
                 self.assertEqual(load_pipeline.call_args.args[2], expected)
 
+    def test_empty_diarization_warns_and_keeps_text(self) -> None:
+        class EmptyAnnotation:
+            def __bool__(self) -> bool:
+                return False
+
+            def itertracks(self, yield_label: bool = False):
+                return iter(())
+
+        class Output:
+            speaker_diarization = EmptyAnnotation()
+            exclusive_speaker_diarization = EmptyAnnotation()
+
+        result = {"segments": [{"start": 0.0, "end": 1.0, "text": "bonjour"}]}
+        with (
+            mock.patch.object(cli, "load_pyannote_pipeline", return_value=lambda *_, **__: Output()),
+            mock.patch.object(cli, "console") as console,
+        ):
+            enriched = cli.apply_speaker_diarization(result, Path("/tmp/a.m4a"), "m", "t", "cpu", None, None)
+
+        self.assertEqual(enriched["segments"], result["segments"])
+        console.print.assert_called_once()
+
     def test_pipeline_is_downloaded_once_and_reused(self) -> None:
         fake_pipeline_class = mock.Mock()
         fake_module = mock.Mock(Pipeline=fake_pipeline_class)
@@ -572,6 +594,15 @@ class ArgParsingTests(unittest.TestCase):
         self.assertTrue(args.diarize)
         self.assertTrue(args.speaker_separation)
         self.assertTrue(args.word_timestamps)
+
+    def test_parse_args_speaker_range_enables_diarization(self) -> None:
+        for extra in (["--min-speakers", "1", "--max-speakers", "4"], ["--max-speakers", "4"], ["--min-speakers", "2"]):
+            with self.subTest(extra=extra):
+                args = parse_args(["--input", "/tmp/meeting.m4a", *extra])
+                self.assertTrue(args.diarize)
+                self.assertTrue(args.speaker_separation)
+                self.assertTrue(args.word_timestamps)
+        self.assertFalse(parse_args(["--input", "/tmp/meeting.m4a"]).diarize)
 
     def test_build_diarization_options_uses_num_speakers_for_exact_count(self) -> None:
         self.assertEqual(build_diarization_options(3, 3), {"num_speakers": 3})

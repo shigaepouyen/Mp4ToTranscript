@@ -556,12 +556,15 @@ def apply_speaker_diarization(
         str(file_path),
         **build_diarization_options(min_speakers=min_speakers, max_speakers=max_speakers),
     )
-    annotation = (
-        getattr(diarization_result, "exclusive_speaker_diarization", None)
-        or getattr(diarization_result, "speaker_diarization", None)
-        or diarization_result
-    )
+    # Comparer à None : une annotation vide est « fausse » sans être absente.
+    annotation = getattr(diarization_result, "exclusive_speaker_diarization", None)
+    if annotation is None:
+        annotation = getattr(diarization_result, "speaker_diarization", None)
+    if annotation is None:
+        annotation = diarization_result
     speaker_spans = diarization_annotation_to_spans(annotation)
+    if not speaker_spans:
+        console.print("[yellow]Aucune voix detectee par la diarisation : texte ecrit sans intervenants.[/yellow]")
     enriched_result = clone_result_with_segments(result)
     enriched_result["segments"] = assign_speakers_to_segments(enriched_result.get("segments") or [], speaker_spans)
     return enriched_result
@@ -2287,13 +2290,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--min-speakers",
         type=int,
         default=None,
-        help="Nombre minimum d'intervenants attendu pour aider la diarisation.",
+        help="Nombre minimum d'intervenants attendu. Active --diarize.",
     )
     parser.add_argument(
         "--max-speakers",
         type=int,
         default=None,
-        help="Nombre maximum d'intervenants attendu pour aider la diarisation.",
+        help="Nombre maximum d'intervenants attendu. Active --diarize.",
     )
     parser.add_argument(
         "--llm-provider",
@@ -2372,7 +2375,6 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         if args.min_speakers is not None or args.max_speakers is not None:
             parser.error("--speakers ne se combine pas avec --min-speakers ou --max-speakers.")
         args.min_speakers = args.max_speakers = args.speakers
-        args.diarize = True
 
     if args.min_speakers is not None and args.min_speakers <= 0:
         parser.error("--min-speakers doit etre strictement positif.")
@@ -2386,6 +2388,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         and args.min_speakers > args.max_speakers
     ):
         parser.error("--min-speakers ne peut pas etre superieur a --max-speakers.")
+
+    if args.min_speakers is not None or args.max_speakers is not None:
+        # Donner un nombre d'intervenants n'a de sens qu'avec la diarisation :
+        # l'ignorer en silence produirait un texte sans aucun intervenant.
+        args.diarize = True
 
     if args.output:
         output_path = Path(args.output).expanduser()

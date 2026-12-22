@@ -417,8 +417,8 @@ Compte-rendu enrichi avec participants, resume, sujets, decisions, actions, acti
 - `--diarization-model`: modele Hugging Face utilise pour la diarisation.
 - `--hf-token`: token Hugging Face explicite.
 - `--speakers`: nombre exact d'intervenants, s'il est connu. Active `--diarize`. Ne se combine pas avec `--min-speakers` / `--max-speakers`.
-- `--min-speakers`: nombre minimum d'intervenants attendu.
-- `--max-speakers`: nombre maximum d'intervenants attendu.
+- `--min-speakers`: nombre minimum d'intervenants attendu. Active `--diarize`.
+- `--max-speakers`: nombre maximum d'intervenants attendu. Active `--diarize`.
 
 Donner le nombre d'intervenants est le réglage qui améliore le plus le résultat :
 sans lui, l'algorithme doit deviner combien de voix il entend, et c'est sa
