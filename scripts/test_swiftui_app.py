@@ -60,7 +60,8 @@ with tempfile.TemporaryDirectory(prefix="transcription déplacée ") as director
     request = {"source": str(args.audio.resolve()), "cache_dir": str(root / "cache"),
                "options": {"model": args.model, "language": "fr", "prompt": "",
                            "format": "txt", "mode": "clean", "timestamps": False,
-                           "output": str(root / "exports"), "cloud": False, "api_key": ""}}
+                           "output": str(root / "exports"), "cloud": False, "api_key": "",
+                           "speakers": -1}}
     result = subprocess.run([str(worker)], input=json.dumps(request) + "\n",
                             text=True, capture_output=True, cwd=root, env=env, timeout=300)
     print(result.stdout, flush=True)
@@ -69,10 +70,12 @@ with tempfile.TemporaryDirectory(prefix="transcription déplacée ") as director
     events = [json.loads(line) for line in result.stdout.splitlines()]
     assert any(e["event"] == "model" and "aucun téléchargement" in e["text"] for e in events)
     done = next(e for e in events if e["event"] == "done")
+    assert done.get("speakers"), "No voice found: the speaker engine is missing or silent"
+    print("Voices:", ", ".join(f"{v['label']} ({v['seconds']:.0f} s)" for v in done["speakers"]))
     for output in done["outputs"]:
         content = Path(output).read_text().strip()
         assert content, "Empty transcription"
         print(content)
     size = subprocess.run(["du", "-sh", str(app)], capture_output=True, text=True).stdout.split()[0]
     print(f"PASS: {size}, {len(native_files)} native binaries audited, signature valid after "
-          "relocation, no Qt, bundled FFmpeg/FFprobe, offline transcription.")
+          "relocation, no Qt, bundled FFmpeg/FFprobe, offline transcription and speakers.")

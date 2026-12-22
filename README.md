@@ -51,7 +51,8 @@ les fichiers PNG et ICNS.
 L’app cible Apple Silicon. Elle contient une signature locale de construction,
 mais pas une signature Developer ID ni une notarisation Apple pour une diffusion
 publique. Les modèles ne sont pas inclus : un modèle absent nécessite un premier
-téléchargement. La diarisation reste une fonction de la CLI, pas de l’interface.
+téléchargement. La séparation des voix est disponible dans l’app SwiftUI (ci-dessous)
+et dans la CLI, pas dans cette interface Qt.
 
 La version Qt est fixée à 6.8.3, validée avec une vraie fenêtre macOS. Le journal
 du lanceur se trouve dans `~/Library/Logs/Mp4ToTranscript/launch.log`.
@@ -64,6 +65,37 @@ nécessite de conserver `.venv` et le projet à leur emplacement. Elle utilise
 Si le Finder conserve une ancienne icône après reconstruction, quitter puis
 relancer l’app. Si nécessaire, retirer uniquement son raccourci du Dock et y
 glisser la nouvelle copie du `.app`.
+
+### App SwiftUI et séparation des voix
+
+L’app SwiftUI (macOS 26) remplace l’app Qt. Pour la construire et l’installer dans
+Applications :
+
+```bash
+.venv/bin/python -m pip install -e ".[build]"
+.venv/bin/python scripts/build_swiftui_app.py --release --install Mp4ToTranscript.app
+```
+
+Dans la barre d’outils, le menu **Sans voix** indique combien de personnes parlent.
+Il faut le régler **avant** de déposer le fichier, car la transcription démarre aussitôt.
+Le nombre exact donne le résultat le plus fiable ; « Nombre de personnes inconnu »
+peut réunir ou couper des voix. Le choix est mémorisé : le vérifier à chaque
+enregistrement.
+
+Une fois le fichier créé, **Nommer les intervenants…** remplace « Intervenant 1 » par
+un nom, avec un extrait pour reconnaître chaque voix. Les noms restent modifiables. Un
+fichier retouché à la main n’est jamais écrasé : la version nommée est créée à côté.
+
+Tout se passe sur le Mac, sans compte ni token Hugging Face. Le moteur
+([sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)) et ses modèles, environ 80 Mo,
+sont dans l’app. Il diffère de celui de la CLI (pyannote.audio, plus lourd) : les deux
+peuvent se tromper à des endroits différents. L’app identifie des **voix**, pas des
+personnes, et n’enregistre aucune empreinte vocale.
+
+Séparer les voix demande l’heure de chaque mot : un fichier déjà transcrit sans cette
+option repasse une fois par Whisper. Ensuite, changer le nombre de personnes réutilise
+le texte. Les textes et les noms donnés sont gardés en clair dans
+`~/Library/Caches/Mp4ToTranscript/speakers`.
 
 ### Utilisation
 
@@ -105,7 +137,7 @@ La file elle-même est conservée uniquement pendant la session.
 Les exports ne remplacent jamais un fichier existant : un suffixe numérique est
 ajouté en cas de collision. Par défaut, ils sont dans `transcripts`, à côté de
 chaque source. Un dossier ajouté produit des exports individuels ; le regroupement
-et la diarisation restent disponibles dans la CLI.
+reste disponible dans la CLI.
 
 Le cache local de transcription se trouve dans `~/Library/Caches/Mp4ToTranscript`
 (modifiable avec `MP4_TRANSCRIPT_CACHE_DIR`). Changer le format, le profil ou les

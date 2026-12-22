@@ -49,7 +49,7 @@ class WorkerTests(unittest.TestCase):
                 self.assertEqual(self.model.call_count, 1)
                 self.assertEqual(transcribe.call_args.args[0], "/local/test-model")
                 self.assertNotEqual(first, second)
-                self.assertEqual(Path(first[0]).read_text(), "Bonjour")
+                self.assertEqual(Path(first["outputs"][0]).read_text(), "Bonjour")
                 config["prompt"] = "Nouveau contexte"
                 worker.process(source, config, root / "cache")
                 self.assertEqual(transcribe.call_count, 2)
@@ -73,7 +73,7 @@ class WorkerTests(unittest.TestCase):
             config = options()
             config.update(format="both", output=str(root / "exports"))
             with mock.patch.object(worker.cli, "ensure_ffmpeg_available"), mock.patch.object(worker.cli, "load_whisper_module"), mock.patch.object(worker.cli, "run_whisper", return_value={"segments": []}) as transcribe, mock.patch.object(worker.cli, "render_transcription", return_value="Text") as render:
-                outputs = worker.process(source, config, root / "cache")
+                outputs = worker.process(source, config, root / "cache")["outputs"]
                 self.assertEqual(len(outputs), 2)
                 self.assertEqual(transcribe.call_count, 1)
                 self.assertTrue(all(call.kwargs["llm_provider"] == "none" for call in render.call_args_list))

@@ -19,7 +19,8 @@ a = Analysis([str(root / "scripts/app_entry.py")], pathex=[str(root)],
     binaries=binaries, datas=datas,
     # MLX's native extension imports these Python helpers dynamically.
     hiddenimports=["mlx_whisper", "mlx._reprlib_fix", "mlx.__array_api_info", "tiktoken_ext.openai_public"],
-    excludes=["torch", "torchaudio", "pyannote", "tkinter", "matplotlib", "pandas", "IPython", "pytest"],
+    # Speaker separation is only offered by the SwiftUI app.
+    excludes=["sherpa_onnx", "torch", "torchaudio", "pyannote", "tkinter", "matplotlib", "pandas", "IPython", "pytest"],
     noarchive=False)
 pyz = PYZ(a.pure)
 exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name="Mp4ToTranscript",

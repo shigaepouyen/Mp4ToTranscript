@@ -67,6 +67,7 @@ enum Preference {
     static let prompt = "prompt"
     static let output = "output"
     static let cloud = "cloud"
+    static let speakers = "speakers"
 
     static let defaultModel = "mlx-community/whisper-large-v3-mlx"
 
@@ -74,7 +75,7 @@ enum Preference {
         UserDefaults.standard.register(defaults: [
             profile: Profile.clean.rawValue, language: Language.french.rawValue,
             format: "md", model: defaultModel, timestamps: false,
-            prompt: "", output: "", cloud: false,
+            prompt: "", output: "", cloud: false, speakers: SpeakerCount.off,
         ])
     }
 }
@@ -90,6 +91,8 @@ struct JobOptions {
     var output: String
     var cloud: Bool
     var apiKey: String
+    /// See `SpeakerCount`.
+    var speakers: Int
 
     /// OpenAI only applies to the « Compte rendu » profile, as in the Qt app.
     var sendsToOpenAI: Bool { cloud && profile == .meetingPlus }
@@ -107,13 +110,15 @@ struct JobOptions {
             cloud: defaults.bool(forKey: Preference.cloud),
             apiKey: defaults.bool(forKey: Preference.cloud)
                 ? (Keychain.read().nilIfEmpty ?? ProcessInfo.processInfo.environment["OPENAI_API_KEY"] ?? "")
-                : "")
+                : "",
+            speakers: defaults.integer(forKey: Preference.speakers))
     }
 
     var json: [String: Any] {
         ["model": model, "language": language.rawValue, "prompt": prompt,
          "format": format, "mode": profile.rawValue, "timestamps": timestamps,
-         "output": output, "cloud": sendsToOpenAI, "api_key": sendsToOpenAI ? apiKey : ""]
+         "output": output, "cloud": sendsToOpenAI, "api_key": sendsToOpenAI ? apiKey : "",
+         "speakers": speakers]
     }
 }
 

@@ -10,9 +10,11 @@ struct ContentView: View {
     let history: HistoryStore
     @AppStorage(Preference.profile) private var profile = Profile.clean
     @AppStorage(Preference.language) private var language = Language.french
+    @AppStorage(Preference.speakers) private var speakers = SpeakerCount.off
     @State private var columns = NavigationSplitViewVisibility.detailOnly
     @State private var selection: HistoryEntry.ID?
     @State private var previewURL: URL?
+    @State private var naming: HistoryEntry?
     @State private var importing = false
     @State private var targeted = false
     @ObservedObject private var commands = CommandState.shared
@@ -26,7 +28,7 @@ struct ContentView: View {
                 .toolbar(removing: .sidebarToggle)
         } detail: {
             stage
-                .frame(minWidth: 440, maxWidth: .infinity, minHeight: 300, maxHeight: .infinity)
+                .frame(minWidth: 520, maxWidth: .infinity, minHeight: 300, maxHeight: .infinity)
                 .dropDestination(for: URL.self) { urls, _ in
                     guard !engine.isRunning else { return false }
                     engine.submit(urls)
@@ -35,6 +37,7 @@ struct ContentView: View {
         }
         .toolbar { toolbar }
         .quickLookPreview($previewURL)
+        .sheet(item: $naming) { SpeakerNamesSheet(entry: $0, history: history) }
         .onChange(of: engine.entryID) { selection = nil }
         .onChange(of: commands.openRequests) { importing = true }
         .onChange(of: commands.historyToggles) { toggleHistory() }
@@ -59,15 +62,17 @@ struct ContentView: View {
     private var actions: EntryActions {
         EntryActions(
             preview: { previewURL = $0 },
+            nameSpeakers: { naming = $0 },
             retranscribe: { entry in
                 guard let source = entry.source.resolve() else {
                     engine.notice = .init(title: "Fichier source introuvable",
                                           message: "« \(entry.source.name) » a été supprimé ou n’est plus accessible.")
                     return
                 }
-                // Same profile and language as the original transcription.
+                // Same profile, language and number of people as the original transcription.
                 engine.submit([source], profile: Profile(rawValue: entry.profile),
-                              language: Language(rawValue: entry.language))
+                              language: Language(rawValue: entry.language),
+                              speakers: entry.speakerCount)
             },
             remove: { ids in
                 if let selection, ids.contains(selection) { self.selection = nil }
@@ -115,6 +120,23 @@ struct ContentView: View {
             .disabled(engine.isRunning)
             .help("Langue de l’enregistrement : \(language.title)")
             .accessibilityLabel("Langue : \(language.title)")
+
+            Menu {
+                Picker("Intervenants", selection: $speakers) {
+                    Text(SpeakerCount.title(SpeakerCount.off)).tag(SpeakerCount.off)
+                    Text(SpeakerCount.title(SpeakerCount.automatic)).tag(SpeakerCount.automatic)
+                    ForEach(Array(SpeakerCount.known), id: \.self) { count in
+                        Text(SpeakerCount.title(count)).tag(count)
+                    }
+                }
+                .pickerStyle(.inline)
+                .labelsHidden()
+            } label: {
+                Text(SpeakerCount.short(speakers))
+            }
+            .disabled(engine.isRunning)
+            .help("Indiquer qui parle. Le résultat est plus fiable avec le nombre exact de personnes.")
+            .accessibilityLabel("Intervenants : \(SpeakerCount.title(speakers))")
         }
     }
 
@@ -215,9 +237,9 @@ struct ContentView: View {
                 downloadProgress(download)
             } else if step == 4, let fraction = engine.audioFraction {
                 ProgressView(value: fraction)
-                    .accessibilityLabel("Transcription de l’audio")
+                    .accessibilityLabel(engine.separatingVoices ? "Séparation des voix" : "Transcription de l’audio")
                     .accessibilityValue("\(Int(fraction * 100)) %")
-                Text("\(Int(fraction * 100)) % de l’audio transcrit")
+                Text("\(Int(fraction * 100)) % de l’audio \(engine.separatingVoices ? "analysé" : "transcrit")")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
             } else {
