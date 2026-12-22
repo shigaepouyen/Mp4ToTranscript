@@ -80,11 +80,18 @@ Dans la barre d’outils, le menu **Sans voix** indique combien de personnes par
 Il faut le régler **avant** de déposer le fichier, car la transcription démarre aussitôt.
 Le nombre exact donne le résultat le plus fiable ; « Nombre de personnes inconnu »
 peut réunir ou couper des voix. Le choix est mémorisé : le vérifier à chaque
-enregistrement.
+enregistrement. Compter les personnes qui **parlent**, pas celles qui sont présentes.
+
+Avec un nombre trop grand, une même personne est coupée en plusieurs voix. L’app prévient
+quand deux voix se ressemblent beaucoup et propose de relancer avec moins de voix, sans
+retranscrire. C’est un indice, pas une certitude : elle peut manquer un cas, ou se
+tromper quand des personnes parlent en même temps.
 
 Une fois le fichier créé, **Nommer les intervenants…** remplace « Intervenant 1 » par
-un nom, avec un extrait pour reconnaître chaque voix. Les noms restent modifiables. Un
-fichier retouché à la main n’est jamais écrasé : la version nommée est créée à côté.
+un nom, avec un extrait pour reconnaître chaque voix. Les noms restent modifiables.
+Donner le même nom à deux voix réunit leurs lignes ; le résumé d’un compte rendu, lui,
+n’est pas refait. Un fichier retouché à la main n’est jamais écrasé : la version nommée
+est créée à côté.
 
 Tout se passe sur le Mac, sans compte ni token Hugging Face. Le moteur
 ([sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)) et ses modèles, environ 80 Mo,

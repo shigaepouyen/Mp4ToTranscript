@@ -18,7 +18,7 @@ from typing import Any
 
 SAMPLE_RATE = 16000
 # À augmenter dès qu'un changement ici modifie le résultat : invalide le cache.
-ENGINE_VERSION = 1
+ENGINE_VERSION = 2
 AUTOMATIC = -1
 MAX_SPEAKERS = 20
 # Assez pour aller vite, sans prendre toute la machine.
@@ -184,6 +184,30 @@ def group_voices(durations: Sequence[float], vectors: Any, count: int) -> list[i
     return (vectors @ centers.T).argmax(1).tolist()
 
 
+def similar_voices(durations: Sequence[float], vectors: Any, voices: Sequence[int]) -> list[list[int]]:
+    """Voix si proches que le mode automatique les aurait réunies : sans doute une seule personne.
+
+    Sert à prévenir quand le nombre de personnes demandé est trop grand.
+    """
+    import numpy as np
+
+    vectors = np.asarray(vectors, dtype=float)
+    vectors = vectors / np.maximum(np.linalg.norm(vectors, axis=1, keepdims=True), 1e-9)
+    # Une bribe ne dit rien de fiable sur la voix.
+    weights = np.where(np.asarray(durations, dtype=float) >= RELIABLE_TURN_SECONDS, durations, 0.0)
+    totals = {voice: weights[np.equal(voices, voice)].sum() for voice in sorted(set(voices))}
+    known = [voice for voice, total in totals.items() if total > 0]
+    if len(known) < 2:
+        return []
+    # Moyennes non normalisées : leur produit donne la distance moyenne entre les tours des deux voix.
+    means = np.array([weights[np.equal(voices, voice)] @ vectors[np.equal(voices, voice)] / totals[voice]
+                      for voice in known])
+    history = _merge_history(means, [totals[voice] for voice in known])
+    labels = [labels for distance, labels in history if distance <= SAME_VOICE_DISTANCE][-1]
+    groups = [[voice for voice, label in zip(known, labels) if label == group] for group in np.unique(labels)]
+    return [group for group in groups if len(group) > 1]
+
+
 def without_overlaps(turns: Sequence[tuple[float, float, int]]) -> list[tuple[float, float, int]]:
     """Quand deux voix se superposent, garde le tour le plus long : c'est lui que Whisper transcrit."""
     edges = sorted({edge for start, end, _ in turns for edge in (start, end)})
@@ -207,8 +231,12 @@ def without_overlaps(turns: Sequence[tuple[float, float, int]]) -> list[tuple[fl
 
 
 def detect_voices(source: Path, count: int, progress: Callable[[float, float], None] | None = None,
-                  ) -> list[dict[str, Any]]:
-    """Tours de parole du fichier, au format attendu par `cli.assign_speakers_to_segments`."""
+                  ) -> dict[str, Any]:
+    """Qui parle et quand.
+
+    `segments` : les tours, au format attendu par `cli.assign_speakers_to_segments`.
+    `similar` : les groupes de voix qui sont peut-être une seule personne.
+    """
     import sherpa_onnx
 
     models = ensure_models()
@@ -245,11 +273,16 @@ def detect_voices(source: Path, count: int, progress: Callable[[float, float], N
             turns.append((offset / SAMPLE_RATE + turn.start, offset / SAMPLE_RATE + turn.end))
             vectors.append(extractor.compute(stream))
     if not turns:
-        return []
+        return {"segments": [], "similar": []}
 
-    voices = group_voices([end - start for start, end in turns], vectors, count)
+    durations = [end - start for start, end in turns]
+    voices = group_voices(durations, vectors, count)
     spans = without_overlaps([(start, end, voice) for (start, end), voice in zip(turns, voices)])
     # Numérotés par ordre de première prise de parole.
     order = {voice: index for index, voice in enumerate(dict.fromkeys(voice for *_, voice in spans), start=1)}
-    return [{"start": round(start, 3), "end": round(end, 3), "speaker": f"Intervenant {order[voice]}"}
-            for start, end, voice in spans]
+    similar = [] if count == AUTOMATIC else [
+        [f"Intervenant {number}" for number in sorted(order[voice] for voice in group if voice in order)]
+        for group in similar_voices(durations, vectors, voices)]
+    return {"segments": [{"start": round(start, 3), "end": round(end, 3), "speaker": f"Intervenant {order[voice]}"}
+                         for start, end, voice in spans],
+            "similar": similar}

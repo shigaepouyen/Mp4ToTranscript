@@ -63,21 +63,23 @@ struct ContentView: View {
         EntryActions(
             preview: { previewURL = $0 },
             nameSpeakers: { naming = $0 },
-            retranscribe: { entry in
-                guard let source = entry.source.resolve() else {
-                    engine.notice = .init(title: "Fichier source introuvable",
-                                          message: "« \(entry.source.name) » a été supprimé ou n’est plus accessible.")
-                    return
-                }
-                // Same profile, language and number of people as the original transcription.
-                engine.submit([source], profile: Profile(rawValue: entry.profile),
-                              language: Language(rawValue: entry.language),
-                              speakers: entry.speakerCount)
-            },
+            retranscribe: { retranscribe($0, speakers: $0.speakerCount) },
+            recount: { retranscribe($0, speakers: $1) },
             remove: { ids in
                 if let selection, ids.contains(selection) { self.selection = nil }
                 history.remove(ids)
             })
+    }
+
+    /// Same profile and language as the original transcription.
+    private func retranscribe(_ entry: HistoryEntry, speakers: Int?) {
+        guard let source = entry.source.resolve() else {
+            engine.notice = .init(title: "Fichier source introuvable",
+                                  message: "« \(entry.source.name) » a été supprimé ou n’est plus accessible.")
+            return
+        }
+        engine.submit([source], profile: Profile(rawValue: entry.profile),
+                      language: Language(rawValue: entry.language), speakers: speakers)
     }
 
     // MARK: - Barre d'outils

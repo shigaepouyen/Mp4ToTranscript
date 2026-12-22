@@ -105,13 +105,13 @@ def write_unique(directory: Path, stem: str, suffix: str, text: str) -> Path:
             index += 1
 
 
-def speaker_turns(source: Path, count: int, cache_dir: Path) -> list[dict]:
-    """Who speaks when. Cached, so that the numbers stay the same from one run to the next."""
+def speaker_turns(source: Path, count: int, cache_dir: Path) -> dict:
+    """Who speaks when, see `speakers.detect_voices`. Cached, so that the numbers stay the same from one run to the next."""
     cache = cache_dir / "speakers" / (content_key(
         source, {"engine": speakers.ENGINE_VERSION, "count": count}) + ".json")
     cached = read_cache(cache)
     if cached is not None:
-        return cached["segments"]
+        return cached
     status(4, "Séparation des voix", "Repérage de qui parle et quand, sur votre Mac…", voices=True)
 
     def progress(done: float, total: float) -> None:
@@ -119,9 +119,9 @@ def speaker_turns(source: Path, count: int, cache_dir: Path) -> list[dict]:
         print(f"{int(done)}/{int(total)} [voix]", file=sys.stderr, flush=True)
 
     with contextlib.redirect_stdout(sys.stderr):
-        turns = speakers.detect_voices(source, count, progress)
-    save_cache(cache, {"segments": turns})
-    return turns
+        detected = speakers.detect_voices(source, count, progress)
+    save_cache(cache, detected)
+    return detected
 
 
 def describe_speakers(result: dict) -> list[dict]:
@@ -148,6 +148,35 @@ def apply_names(text: str, names: dict[str, str]) -> str:
     return re.sub(r"(?:\bl[’'])?\bintervenant (\d+)\b", name, text, flags=re.IGNORECASE)
 
 
+def verbatim(segments: list[dict], layout: dict) -> str:
+    """The lines of the transcript, exactly as `cli.render_transcription` writes them."""
+    report = layout["mode"] in {"meeting", "meeting-plus"}
+    body = cli.render_plain_segments(segments, layout["timestamps"] or report,
+                                     "clean" if report else layout["mode"], True)
+    return "\n".join(f"- {line}" for line in body.splitlines()) if layout["format"] == "md" else body
+
+
+def with_names(text: str, names: dict[str, str], segments: list[dict], layout: dict) -> str:
+    """The text with its names. Voices given the same name become one, and their lines are joined.
+
+    Lines are rebuilt from the segments, so that a sentence cut between two voices is whole
+    again. The report above them is kept: nothing is sent to OpenAI a second time.
+    """
+    labels = cli.collect_detected_speakers(segments)
+    first: dict[str, str] = {}
+    kept = {label: first.setdefault(names.get(label, label).casefold(), label) for label in labels}
+    if len(first) < len(labels):
+        joined = [{**segment, "speaker": kept.get(segment["speaker"])} for segment in segments]
+        remaining = list(first.values())
+        text = text.replace(verbatim(segments, layout), verbatim(joined, layout))
+        text = text.replace(f"Intervenants detectes: {', '.join(labels)}\n",
+                            f"Intervenants detectes: {', '.join(remaining)}\n", 1)
+        text = text.replace("\n".join(f"- {label}" for label in labels) + "\n",
+                            "\n".join(f"- {label}" for label in remaining) + "\n", 1)
+        names = {**names, **{label: names.get(kept[label], kept[label]) for label in labels}}
+    return apply_names(text, names)
+
+
 def rename(record_path: Path, outputs: list[str], names: dict[str, str]) -> list[str]:
     """Write the names into the exports of an earlier job, without transcribing again.
 
@@ -161,10 +190,13 @@ def rename(record_path: Path, outputs: list[str], names: dict[str, str]) -> list
     if len(outputs) != len(record["texts"]):
         raise RuntimeError("Un des fichiers de cette transcription est introuvable. Relancez la transcription.")
     names = {label: " ".join(name.split()) for label, name in names.items() if name.strip()}
+    # Absent from the records of version 0.7.0: names are written, lines are not joined.
+    segments = record.get("segments", [])
+    layouts = record.get("layouts", [{}] * len(outputs))
     paths = []
-    for output, text in zip(map(Path, outputs), record["texts"]):
-        named = apply_names(text, names)
-        if output.read_text(encoding="utf-8") == apply_names(text, record["names"]):
+    for output, text, layout in zip(map(Path, outputs), record["texts"], layouts):
+        named = with_names(text, names, segments, layout)
+        if output.read_text(encoding="utf-8") == with_names(text, record["names"], segments, layout):
             fd, temporary = tempfile.mkstemp(dir=output.parent, prefix=".", suffix=".tmp")
             try:
                 with os.fdopen(fd, "w", encoding="utf-8") as stream:
@@ -208,12 +240,14 @@ def process(source: Path, options: dict, cache_dir: Path) -> dict:
     else:
         emit("model", text="Transcription déjà en cache · aucun modèle à charger ou télécharger.")
         status(4, "Transcription réutilisée", "Le texte existant est prêt : l’analyse audio est ignorée.")
+    similar: list[list[str]] = []
     if count:
         if "mlx_whisper" in sys.modules:
             cli.free_whisper_memory()
         result = cli.clone_result_with_segments(result)
-        result["segments"] = cli.assign_speakers_to_segments(
-            result["segments"], speaker_turns(source, count, cache_dir))
+        detected = speaker_turns(source, count, cache_dir)
+        similar = detected["similar"]
+        result["segments"] = cli.assign_speakers_to_segments(result["segments"], detected["segments"])
     voices = describe_speakers(result) if count else []
     formats = ["txt", "md"] if options["format"] == "both" else [options["format"]]
     directory = Path(options["output"]) if options["output"] else source.parent / "transcripts"
@@ -233,8 +267,14 @@ def process(source: Path, options: dict, cache_dir: Path) -> dict:
         # Read back by `rename`; one record per job, next to the cached turns.
         fd, record = tempfile.mkstemp(dir=cache_dir / "speakers", prefix="names-", suffix=".json")
         os.close(fd)
-        save_cache(Path(record), {"texts": texts, "names": {}})
-        done.update(speakers=voices, record=record)
+        save_cache(Path(record), {
+            "texts": texts, "names": {}, "segments": cli.extract_segments(result),
+            "layouts": [{"format": fmt, "mode": options["mode"], "timestamps": options["timestamps"]}
+                        for fmt in formats]})
+        # A voice without any word is not in the text: nothing to say about it.
+        written = {voice["label"] for voice in voices}
+        similar = [[label for label in group if label in written] for group in similar]
+        done.update(speakers=voices, record=record, similar=[group for group in similar if len(group) > 1])
     return done
 
 
