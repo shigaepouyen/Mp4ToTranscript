@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import argparse
 import gc
+import hashlib
 import json
 import os
 import re
 import subprocess
+import sys
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -67,6 +69,14 @@ WORD_REPETITION_RE = re.compile(r"\b(\w{3,})\s+\1\b", re.IGNORECASE)
 SPACE_BEFORE_PUNCTUATION_RE = re.compile(r"\s+([,;:.!?])")
 MISSING_SPACE_AFTER_PUNCTUATION_RE = re.compile(r"([,;:.!?])(?=[^\s,;:.!?])")
 SPEAKER_TOKEN_RE = re.compile(r"(?i)^(speaker|spk|intervenant)[ _-]?0*(\d+)$")
+MAX_SPEAKER_GAP_SECONDS = 1.0
+MAX_ISOLATED_WORDS = 2
+MAX_ISOLATED_SECONDS = 1.0
+MAX_ISOLATED_PAUSE_SECONDS = 0.3
+SHORT_REPLY_WORDS = frozenset(
+    "oui ouais ouaip non nan si ok okay d'accord voilà exactement exact carrément ah oh hum hmm mmh "
+    "bah merci super parfait bien yes yeah yep no right sure".split()
+)
 MACOS_MALLOC_ENV_VARS = (
     "MallocStackLogging",
     "MallocStackLoggingNoCompact",
@@ -368,7 +378,7 @@ def require_huggingface_token(explicit_token: str | None) -> str:
     return token
 
 
-def preflight_diarization(model_name: str, explicit_token: str | None) -> None:
+def preflight_diarization(model_name: str, explicit_token: str | None, requested_device: str) -> None:
     """Vérifie l'accès au modèle de diarisation avant la transcription.
 
     Un token absent ou un modèle non autorisé doit échouer tout de suite,
@@ -384,6 +394,14 @@ def preflight_diarization(model_name: str, explicit_token: str | None) -> None:
             "avec le compte Hugging Face qui a cree le token."
         ) from exc
 
+    device = detect_device(requested_device)
+    if device == "cpu" and requested_device != "cpu":
+        raise RuntimeError(
+            "Aucun GPU utilisable pour la diarisation. Le processeur est lent et peut bloquer la machine : "
+            "ajoute `--device cpu` pour l'accepter."
+        )
+    load_pyannote_pipeline(model_name, token, device)
+
 
 def load_pyannote_pipeline(model_name: str, auth_token: str, device: str) -> Any:
     pipeline = fetch_pyannote_pipeline(model_name, auth_token)
@@ -393,8 +411,12 @@ def load_pyannote_pipeline(model_name: str, auth_token: str, device: str) -> Any
             import torch
 
             pipeline.to(torch.device(device))
-        except Exception:
-            console.print(f"[yellow]Impossible d'envoyer la diarisation sur {device}, execution sur cpu.[/yellow]")
+        except Exception as exc:
+            raise RuntimeError(
+                f"Impossible de lancer la diarisation sur {device}: {exc}\n"
+                "Le processeur peut prendre le relais, mais il est lent et peut bloquer la machine : "
+                "ajoute `--device cpu` pour l'accepter."
+            ) from exc
 
     return pipeline
 
@@ -458,32 +480,91 @@ def extract_timed_words(segment: dict[str, Any]) -> list[dict[str, Any]]:
     return words
 
 
-def split_segment_by_word_speakers(
-    segment: dict[str, Any],
+def find_nearest_speaker(start: float, end: float, speaker_spans: Sequence[dict[str, Any]]) -> str | None:
+    """Locuteur du tour de parole le plus proche, s'il est à moins de MAX_SPEAKER_GAP_SECONDS."""
+    best_speaker: str | None = None
+    best_gap = MAX_SPEAKER_GAP_SECONDS
+    for span in speaker_spans:
+        gap = max(0.0, float(span["start"]) - end, start - float(span["end"]))
+        if gap < best_gap:
+            best_gap = gap
+            best_speaker = span["speaker"]
+    return best_speaker
+
+
+def merge_word_fragments(words: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Recolle les fragments d'un même mot (« c » + « 'est »).
+
+    Seuls l'apostrophe et le trait d'union recollent : les langues écrites
+    sans espaces ne doivent pas voir tout un segment fondu en un seul mot.
+    """
+    merged: list[dict[str, Any]] = []
+    for word in words:
+        text = word["word"]
+        if merged and not text[0].isspace() and (text[0] in "'’-" or merged[-1]["word"][-1] in "'’-"):
+            merged[-1] = {**merged[-1], "word": merged[-1]["word"] + word["word"], "end": word["end"]}
+        else:
+            merged.append(dict(word))
+    return merged
+
+
+def resolve_word_speakers(
     words: Sequence[dict[str, Any]],
     speaker_spans: Sequence[dict[str, Any]],
     fallback_speaker: str | None,
-) -> list[dict[str, Any]]:
-    word_speakers = [find_dominant_speaker(word["start"], word["end"], speaker_spans) for word in words]
+) -> list[str | None]:
+    speakers = [find_dominant_speaker(word["start"], word["end"], speaker_spans) for word in words]
 
     # Un mot tombé entre deux tours de parole prend le locuteur de son voisin,
     # pour éviter qu'une imprécision d'horodatage ne crée un faux changement.
-    previous: str | None = None
-    for index, speaker in enumerate(word_speakers):
-        if speaker is None:
-            word_speakers[index] = previous
-        else:
-            previous = speaker
-    following: str | None = None
-    for index in range(len(word_speakers) - 1, -1, -1):
-        if word_speakers[index] is None:
-            word_speakers[index] = following
-        else:
-            following = word_speakers[index]
+    for order in (range(len(speakers)), range(len(speakers) - 1, -1, -1)):
+        neighbour: str | None = None
+        for index in order:
+            if speakers[index] is None:
+                speakers[index] = neighbour
+            else:
+                neighbour = speakers[index]
+    return [speaker or fallback_speaker for speaker in speakers]
 
+
+def is_short_reply(text: str) -> bool:
+    tokens = [token.strip(".,;:!?…\"«»").lower().replace("’", "'") for token in text.split()]
+    return any(token in SHORT_REPLY_WORDS for token in tokens)
+
+
+def absorb_isolated_words(words: Sequence[dict[str, Any]], speakers: list[str | None]) -> None:
+    """Rend à son voisin un ou deux mots arrachés au milieu de sa phrase.
+
+    Ne touche ni aux vraies réponses courtes (« oui », « d'accord »), ni aux
+    mots séparés du reste par une pause, qui peuvent venir de l'autre personne.
+    """
+    start = 0
+    while start < len(words):
+        end = start
+        while end < len(words) and speakers[end] == speakers[start]:
+            end += 1
+        if (
+            0 < start
+            and end < len(words)
+            and speakers[start - 1] is not None
+            and speakers[start - 1] == speakers[end]
+            and end - start <= MAX_ISOLATED_WORDS
+            and words[end - 1]["end"] - words[start]["start"] <= MAX_ISOLATED_SECONDS
+            and words[start]["start"] - words[start - 1]["end"] <= MAX_ISOLATED_PAUSE_SECONDS
+            and words[end]["start"] - words[end - 1]["end"] <= MAX_ISOLATED_PAUSE_SECONDS
+            and not is_short_reply("".join(word["word"] for word in words[start:end]))
+        ):
+            speakers[start:end] = [speakers[end]] * (end - start)
+        start = end
+
+
+def split_segment_by_word_speakers(
+    segment: dict[str, Any],
+    words: Sequence[dict[str, Any]],
+    speakers: Sequence[str | None],
+) -> list[dict[str, Any]]:
     runs: list[tuple[str | None, list[dict[str, Any]]]] = []
-    for word, speaker in zip(words, word_speakers):
-        speaker = speaker or fallback_speaker
+    for word, speaker in zip(words, speakers):
         if runs and runs[-1][0] == speaker:
             runs[-1][1].append(word)
         else:
@@ -497,15 +578,13 @@ def split_segment_by_word_speakers(
 
     pieces: list[dict[str, Any]] = []
     for speaker, run_words in runs:
-        piece = {key: value for key, value in segment.items() if key not in {"tokens", "id"}}
+        piece = {key: value for key, value in segment.items() if key not in {"tokens", "id", "speaker"}}
         piece["start"] = run_words[0]["start"]
         piece["end"] = run_words[-1]["end"]
         piece["text"] = "".join(word["word"] for word in run_words).strip()
         piece["words"] = list(run_words)
         if speaker:
             piece["speaker"] = speaker
-        else:
-            piece.pop("speaker", None)
         pieces.append(piece)
     return pieces
 
@@ -523,20 +602,44 @@ def assign_speakers_to_segments(
     if not segments or not speaker_spans:
         return [dict(segment) for segment in segments]
 
-    assigned_segments: list[dict[str, Any]] = []
+    segment_words: list[list[dict[str, Any]]] = []
+    segment_speakers: list[list[str | None]] = []
     for segment in segments:
-        seg_start = float(segment.get("start", 0.0))
-        seg_end = float(segment.get("end", seg_start))
-        segment_speaker = find_dominant_speaker(seg_start, seg_end, speaker_spans) or segment.get("speaker")
+        start = float(segment.get("start", 0.0))
+        end = float(segment.get("end", start))
+        fallback = (
+            find_dominant_speaker(start, end, speaker_spans)
+            or segment.get("speaker")
+            or find_nearest_speaker(start, end, speaker_spans)
+        )
+        words = merge_word_fragments(extract_timed_words(segment))
+        segment_words.append(words)
+        # Sans horodatage par mot, le segment entier compte pour un seul bloc.
+        segment_speakers.append(resolve_word_speakers(words, speaker_spans, fallback) if words else [fallback])
 
-        words = extract_timed_words(segment)
+    # Le lissage regarde à travers les segments : Whisper coupe souvent en
+    # pleine phrase, et un mot isolé peut se trouver au bord d'un segment.
+    flat_words: list[dict[str, Any]] = []
+    for segment, words in zip(segments, segment_words):
+        start = float(segment.get("start", 0.0))
+        flat_words.extend(
+            words or [{"word": str(segment.get("text", "")), "start": start, "end": float(segment.get("end", start))}]
+        )
+    flat_speakers = [speaker for speakers in segment_speakers for speaker in speakers]
+    absorb_isolated_words(flat_words, flat_speakers)
+
+    assigned_segments: list[dict[str, Any]] = []
+    position = 0
+    for segment, words, speakers in zip(segments, segment_words, segment_speakers):
+        smoothed = flat_speakers[position : position + len(speakers)]
+        position += len(speakers)
         if words:
-            assigned_segments.extend(split_segment_by_word_speakers(segment, words, speaker_spans, segment_speaker))
+            assigned_segments.extend(split_segment_by_word_speakers(segment, words, smoothed))
             continue
-
         assigned_segment = dict(segment)
-        if segment_speaker:
-            assigned_segment["speaker"] = segment_speaker
+        # Un segment sans mots horodatés garde son attribution d'origine.
+        if speakers[0]:
+            assigned_segment["speaker"] = speakers[0]
         assigned_segments.append(assigned_segment)
 
     return assigned_segments
@@ -1621,6 +1724,52 @@ def run_whisper(
     return mlx_whisper.transcribe(str(file_path), path_or_hf_repo=model, **options)  # type: ignore[no-any-return]
 
 
+def diarization_transcript_cache_path(file_path: Path, options: dict[str, Any]) -> Path:
+    digest = hashlib.sha256()
+    with file_path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    digest.update(json.dumps(options, sort_keys=True).encode())
+    root = os.environ.get("MP4_TRANSCRIPT_CACHE_DIR") or Path.home() / "Library/Caches/Mp4ToTranscript"
+    return Path(root) / "cli" / f"{digest.hexdigest()}.json"
+
+
+def read_cached_transcript(cache_file: Path) -> dict[str, Any] | None:
+    try:
+        cached = json.loads(cache_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return cached if isinstance(cached, dict) and isinstance(cached.get("segments"), list) else None
+
+
+def write_cached_transcript(cache_file: Path, result: dict[str, Any]) -> None:
+    from .desktop_worker import save_cache
+
+    try:
+        save_cache(cache_file, result)
+    except Exception as exc:
+        # Le cache est un filet de sécurité : son échec ne doit rien bloquer.
+        console.print(f"[yellow]Transcription non mise en cache:[/yellow] {exc}")
+
+
+def free_whisper_memory() -> None:
+    """Retire Whisper de la mémoire avant de lancer pyannote.
+
+    mlx_whisper garde le modèle chargé dans ModelHolder ; les deux modèles
+    ensemble peuvent saturer la mémoire et figer la machine.
+    """
+    # `mlx_whisper.transcribe` désigne la fonction : passer par sys.modules.
+    holder = getattr(sys.modules.get("mlx_whisper.transcribe"), "ModelHolder", None)
+    if holder is not None:
+        holder.model = None
+        holder.model_path = None
+    gc.collect()
+    mlx_core = sys.modules.get("mlx.core")
+    clear_cache = getattr(mlx_core, "clear_cache", None)
+    if clear_cache is not None:
+        clear_cache()
+
+
 def transcribe_source(
     model: Any,
     file_path: Path,
@@ -1642,25 +1791,55 @@ def transcribe_source(
     min_speakers: int | None,
     max_speakers: int | None,
 ) -> dict[str, Any]:
-    result = run_whisper(
-        model=model,
-        file_path=file_path,
-        language=language,
-        prompt=prompt,
-        temperature=temperature,
-        device=device,
-        temperature_increment_on_fallback=temperature_increment_on_fallback,
-        condition_on_previous_text=condition_on_previous_text,
-        carry_initial_prompt=carry_initial_prompt,
-        compression_ratio_threshold=compression_ratio_threshold,
-        logprob_threshold=logprob_threshold,
-        no_speech_threshold=no_speech_threshold,
-        word_timestamps=word_timestamps,
-        hallucination_silence_threshold=hallucination_silence_threshold,
-    )
-    if not diarize:
-        return result
+    def transcribe() -> dict[str, Any]:
+        return run_whisper(
+            model=model,
+            file_path=file_path,
+            language=language,
+            prompt=prompt,
+            temperature=temperature,
+            device=device,
+            temperature_increment_on_fallback=temperature_increment_on_fallback,
+            condition_on_previous_text=condition_on_previous_text,
+            carry_initial_prompt=carry_initial_prompt,
+            compression_ratio_threshold=compression_ratio_threshold,
+            logprob_threshold=logprob_threshold,
+            no_speech_threshold=no_speech_threshold,
+            word_timestamps=word_timestamps,
+            hallucination_silence_threshold=hallucination_silence_threshold,
+        )
 
+    if not diarize:
+        return transcribe()
+
+    # La diarisation peut échouer ou être interrompue : la transcription est
+    # gardée pour qu'une relance ne repasse pas par Whisper.
+    cache_file = diarization_transcript_cache_path(
+        file_path,
+        {
+            "model": model,
+            "language": language,
+            "prompt": prompt,
+            "temperature": temperature,
+            "temperature_increment_on_fallback": temperature_increment_on_fallback,
+            "condition_on_previous_text": condition_on_previous_text,
+            "carry_initial_prompt": carry_initial_prompt,
+            "compression_ratio_threshold": compression_ratio_threshold,
+            "logprob_threshold": logprob_threshold,
+            "no_speech_threshold": no_speech_threshold,
+            "word_timestamps": word_timestamps,
+            "hallucination_silence_threshold": hallucination_silence_threshold,
+        },
+    )
+    result = read_cached_transcript(cache_file)
+    if result is None:
+        result = transcribe()
+        write_cached_transcript(cache_file, result)
+        free_whisper_memory()
+    else:
+        console.print("[blue]Transcription deja en cache:[/blue] reprise directe a la diarisation.")
+
+    console.print("[blue]Diarisation en cours...[/blue]")
     token = require_huggingface_token(diarization_token)
 
     return apply_speaker_diarization(
@@ -2470,7 +2649,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
         console.print(f"[blue]Verification de l'acces au modele de diarisation:[/blue] {args.diarization_model}")
         try:
-            preflight_diarization(args.diarization_model, args.hf_token)
+            preflight_diarization(args.diarization_model, args.hf_token, args.device)
         except Exception as exc:
             console.print(f"[bold red]Erreur:[/bold red] {exc}")
             return 1

@@ -485,6 +485,74 @@ class OutputFormatTests(unittest.TestCase):
         self.assertEqual(output_file, transcript_dir / "clients" / "meeting.md")
 
 
+class SpeakerSmoothingTests(unittest.TestCase):
+    A, B = "Intervenant 1", "Intervenant 2"
+
+    def assign(self, words: list[tuple[str, float, float]], spans: list[tuple[float, float, str]]):
+        segment = {
+            "start": words[0][1],
+            "end": words[-1][2],
+            "text": "".join(word for word, _, _ in words),
+            "words": [{"word": word, "start": start, "end": end} for word, start, end in words],
+        }
+        assigned = assign_speakers_to_segments(
+            [segment], [{"start": start, "end": end, "speaker": speaker} for start, end, speaker in spans]
+        )
+        return [(piece.get("speaker"), piece["text"].strip()) for piece in assigned]
+
+    def test_word_torn_from_sentence_returns_to_speaker(self) -> None:
+        pieces = self.assign(
+            [(" un", 0.0, 0.2), (" SE", 0.2, 0.6), (" et", 0.6, 0.8), (" CSM", 0.8, 1.2), (" et", 1.2, 1.4), (" pas", 1.4, 1.8)],
+            [(0.0, 0.8, self.B), (0.8, 1.2, self.A), (1.2, 2.0, self.B)],
+        )
+        self.assertEqual(pieces, [(self.B, "un SE et CSM et pas")])
+
+    def test_isolated_word_is_absorbed_across_whisper_segments(self) -> None:
+        def segment(word: str, start: float, end: float) -> dict:
+            return {"start": start, "end": end, "text": word, "words": [{"word": word, "start": start, "end": end}]}
+
+        assigned = assign_speakers_to_segments(
+            [segment(" specs", 0.0, 0.5), segment(" parce", 0.5, 0.8), segment(" que", 0.8, 1.0)],
+            [
+                {"start": 0.0, "end": 0.5, "speaker": self.B},
+                {"start": 0.5, "end": 0.8, "speaker": self.A},
+                {"start": 0.8, "end": 1.0, "speaker": self.B},
+            ],
+        )
+        self.assertEqual([piece["speaker"] for piece in assigned], [self.B] * 3)
+
+    def test_real_short_replies_are_kept(self) -> None:
+        for reply in (" Oui.", " d'accord,"):
+            with self.subTest(reply=reply):
+                pieces = self.assign(
+                    [(" bon", 0.0, 0.4), (reply, 0.4, 0.7), (" donc", 0.7, 1.0)],
+                    [(0.0, 0.4, self.A), (0.4, 0.7, self.B), (0.7, 1.0, self.A)],
+                )
+                self.assertEqual([speaker for speaker, _ in pieces], [self.A, self.B, self.A])
+
+    def test_word_after_pause_is_kept(self) -> None:
+        pieces = self.assign(
+            [(" bon", 0.0, 0.4), (" mardi", 1.2, 1.6), (" donc", 2.4, 2.8)],
+            [(0.0, 0.4, self.A), (1.2, 1.6, self.B), (2.4, 2.8, self.A)],
+        )
+        self.assertEqual(len(pieces), 3)
+
+    def test_apostrophe_never_splits_a_word(self) -> None:
+        pieces = self.assign(
+            [(" idées", 0.0, 0.5), (" c", 0.5, 0.6), ("'est", 0.6, 1.0), (" déjà", 1.0, 1.4)],
+            [(0.0, 0.6, self.B), (0.6, 1.4, self.A)],
+        )
+        self.assertEqual(pieces, [(self.B, "idées"), (self.A, "c'est déjà")])
+
+    def test_languages_without_spaces_can_still_be_split(self) -> None:
+        pieces = self.assign([("はい", 0.0, 0.5), ("元気", 0.5, 1.0)], [(0.0, 0.5, self.A), (0.5, 1.0, self.B)])
+        self.assertEqual(pieces, [(self.A, "はい"), (self.B, "元気")])
+
+    def test_segment_just_outside_a_turn_takes_nearest_speaker(self) -> None:
+        self.assertEqual(self.assign([(" Oui.", 0.0, 0.4)], [(0.8, 3.0, self.B)]), [(self.B, "Oui.")])
+        self.assertEqual(self.assign([(" Oui.", 0.0, 0.4)], [(5.0, 8.0, self.B)]), [(None, "Oui.")])
+
+
 class DiarizationPreflightTests(unittest.TestCase):
     def setUp(self) -> None:
         cli.PYANNOTE_PIPELINE_CACHE.clear()
@@ -531,7 +599,9 @@ class DiarizationPreflightTests(unittest.TestCase):
                 source.write_bytes(b"audio")
                 result = {"segments": [{"start": 0.0, "end": 1.0, "text": "bonjour"}]}
                 with (
-                    mock.patch.dict("os.environ", {"HF_TOKEN": "hf_test"}, clear=True),
+                    mock.patch.dict(
+                        "os.environ", {"HF_TOKEN": "hf_test", "MP4_TRANSCRIPT_CACHE_DIR": tmp_dir}, clear=True
+                    ),
                     mock.patch.object(cli, "ensure_ffmpeg_available"),
                     mock.patch.object(cli, "load_whisper_module"),
                     mock.patch.object(cli, "estimate_total_duration_seconds", return_value=None),
@@ -545,6 +615,67 @@ class DiarizationPreflightTests(unittest.TestCase):
 
                 self.assertEqual(code, 0)
                 self.assertEqual(load_pipeline.call_args.args[2], expected)
+
+    def test_no_silent_cpu_fallback(self) -> None:
+        with (
+            mock.patch.object(cli, "fetch_pyannote_pipeline"),
+            mock.patch.object(cli, "detect_device", return_value="cpu"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "--device cpu"):
+                cli.preflight_diarization("m", "hf_test", "auto")
+            cli.preflight_diarization("m", "hf_test", "cpu")
+
+        torch = mock.Mock()
+        pipeline = mock.Mock()
+        pipeline.to.side_effect = RuntimeError("boom")
+        with (
+            mock.patch.dict("sys.modules", {"torch": torch}),
+            mock.patch.object(cli, "fetch_pyannote_pipeline", return_value=pipeline),
+            self.assertRaisesRegex(RuntimeError, "--device cpu"),
+        ):
+            cli.load_pyannote_pipeline("m", "hf_test", "mps")
+
+    def test_failed_diarization_does_not_lose_transcription(self) -> None:
+        result = {"segments": [{"start": 0.0, "end": 1.0, "text": "bonjour"}]}
+        diarized = {"segments": [{"start": 0.0, "end": 1.0, "text": "bonjour", "speaker": "Intervenant 1"}]}
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            source = Path(tmp_dir) / "reunion.m4a"
+            source.write_bytes(b"audio")
+            command = ["--input", str(source), "--speakers", "1", "--device", "cpu"]
+            with (
+                mock.patch.dict(
+                    "os.environ", {"HF_TOKEN": "hf_test", "MP4_TRANSCRIPT_CACHE_DIR": tmp_dir + "/cache"}, clear=True
+                ),
+                mock.patch.object(cli, "ensure_ffmpeg_available"),
+                mock.patch.object(cli, "load_whisper_module"),
+                mock.patch.object(cli, "estimate_total_duration_seconds", return_value=None),
+                mock.patch.object(cli, "fetch_pyannote_pipeline"),
+                mock.patch.object(cli, "free_whisper_memory") as free_memory,
+                mock.patch.object(cli, "run_whisper", return_value=result) as whisper,
+                mock.patch.object(
+                    cli, "apply_speaker_diarization", side_effect=[KeyboardInterrupt(), diarized, diarized]
+                ) as diarization,
+                mock.patch.object(cli, "console"),
+            ):
+                self.assertEqual(cli.main(command), 130)
+                free_memory.assert_called_once()
+                self.assertEqual(cli.main(command), 0)
+                whisper.assert_called_once()
+                self.assertEqual(diarization.call_args.kwargs["result"], result)
+
+                self.assertEqual(cli.main([*command, "--langue", "en", "--overwrite"]), 0)
+                self.assertEqual(whisper.call_count, 2)
+
+    def test_free_whisper_memory_drops_model(self) -> None:
+        holder = mock.Mock(model="modele", model_path="chemin")
+        module = mock.Mock(ModelHolder=holder)
+        core = mock.Mock()
+        with mock.patch.dict("sys.modules", {"mlx_whisper.transcribe": module, "mlx.core": core}):
+            cli.free_whisper_memory()
+
+        self.assertIsNone(holder.model)
+        self.assertIsNone(holder.model_path)
+        core.clear_cache.assert_called_once_with()
 
     def test_empty_diarization_warns_and_keeps_text(self) -> None:
         class EmptyAnnotation:

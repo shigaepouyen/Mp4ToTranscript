@@ -432,7 +432,16 @@ python3 Mp4ToTranscript.py --input reunion.m4a --speakers 3
 Chaque mot reçoit son propre intervenant : un segment Whisper où deux personnes
 parlent est coupé au changement de voix, au lieu d'être attribué en bloc à la
 plus bavarde. Un mot tombé entre deux tours de parole prend l'intervenant de
-son voisin. Les horodatages par mot rendent la transcription un peu plus lente.
+son voisin, et un mot isolé au milieu d'une phrase est rendu à celui qui parle.
+Les horodatages par mot rendent la transcription un peu plus lente.
+
+La diarisation refuse de passer sur le processeur sans accord : c'est lent et cela
+peut bloquer la machine. Ajoute `--device cpu` pour l'accepter.
+
+Avec la diarisation, la transcription est gardée dans
+`~/Library/Caches/Mp4ToTranscript/cli` (modifiable avec `MP4_TRANSCRIPT_CACHE_DIR`).
+Une relance sur le même audio et les mêmes réglages reprend directement à la
+diarisation. Ce cache contient le texte en clair : supprime le dossier pour l'effacer.
 
 ### OpenAI
 
