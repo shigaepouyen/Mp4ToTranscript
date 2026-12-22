@@ -18,7 +18,7 @@ from typing import Any
 
 SAMPLE_RATE = 16000
 # À augmenter dès qu'un changement ici modifie le résultat : invalide le cache.
-ENGINE_VERSION = 2
+ENGINE_VERSION = 3
 AUTOMATIC = -1
 MAX_SPEAKERS = 20
 # Assez pour aller vite, sans prendre toute la machine.
@@ -31,6 +31,8 @@ FIRST_PASS_THRESHOLD = 0.4
 SAME_VOICE_DISTANCE = 0.6
 RELIABLE_TURN_SECONDS = 1.0
 MIN_SPEECH_SHARE = 0.02
+# Au-delà, ce n'est plus un simple passage de parole : le tour le plus long l'emporte.
+MAX_HANDOVER_SECONDS = 1.0
 
 _RELEASES = "https://github.com/k2-fsa/sherpa-onnx/releases/download"
 SEGMENTATION = "segmentation.onnx"
@@ -209,7 +211,22 @@ def similar_voices(durations: Sequence[float], vectors: Any, voices: Sequence[in
 
 
 def without_overlaps(turns: Sequence[tuple[float, float, int]]) -> list[tuple[float, float, int]]:
-    """Quand deux voix se superposent, garde le tour le plus long : c'est lui que Whisper transcrit."""
+    """Un seul tour à la fois.
+
+    Une personne qui prend la parole juste avant que l'autre finisse : le chevauchement
+    est partagé en son milieu, sinon ses premiers mots iraient à l'autre. Sinon, le tour
+    le plus long l'emporte : c'est lui que Whisper transcrit.
+    """
+    turns = sorted(turns)
+    for index, (start, end, voice) in enumerate(turns):
+        for later in range(index + 1, len(turns)):
+            next_start, next_end, next_voice = turns[later]
+            if next_start >= end:
+                break
+            if voice != next_voice and start < next_start and end < next_end and end - next_start <= MAX_HANDOVER_SECONDS:
+                middle = (next_start + end) / 2
+                turns[index], turns[later] = (start, middle, voice), (middle, next_end, next_voice)
+                end = middle
     edges = sorted({edge for start, end, _ in turns for edge in (start, end)})
     result: list[tuple[float, float, int]] = []
     pending = sorted(turns)

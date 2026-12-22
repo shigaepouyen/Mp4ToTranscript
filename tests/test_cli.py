@@ -485,6 +485,17 @@ class OutputFormatTests(unittest.TestCase):
         self.assertEqual(output_file, transcript_dir / "clients" / "meeting.md")
 
 
+class DotRunTests(unittest.TestCase):
+    def texts(self, *texts: str) -> list[str]:
+        return [segment["text"] for segment in cli.extract_segments({"segments": [{"text": text} for text in texts]})]
+
+    def test_silences_written_as_dots_are_removed(self) -> None:
+        self.assertEqual(self.texts("...", " … ", "Bon. . . . . . . .", "........ on range"), ["Bon...", "... on range"])
+
+    def test_normal_punctuation_is_kept(self) -> None:
+        self.assertEqual(self.texts("Je pense... enfin.", "はい。", "Version 1.2.3"), ["Je pense... enfin.", "はい。", "Version 1.2.3"])
+
+
 class SpeakerSmoothingTests(unittest.TestCase):
     A, B = "Intervenant 1", "Intervenant 2"
 
@@ -536,6 +547,14 @@ class SpeakerSmoothingTests(unittest.TestCase):
             [(0.0, 0.4, self.A), (1.2, 1.6, self.B), (2.4, 2.8, self.A)],
         )
         self.assertEqual(len(pieces), 3)
+
+    def test_first_word_stretched_over_a_silence_goes_to_the_new_speaker(self) -> None:
+        # Whisper fait commencer « je » dès la fin de « mardi ».
+        pieces = self.assign(
+            [(" on", 0.0, 0.3), (" range", 0.3, 0.7), (" mardi", 0.7, 1.0), (" je", 1.0, 1.9), (" préfère", 1.9, 2.3), (" jeudi", 2.3, 2.8)],
+            [(0.0, 1.5, self.A), (1.75, 3.0, self.B)],
+        )
+        self.assertEqual(pieces, [(self.A, "on range mardi"), (self.B, "je préfère jeudi")])
 
     def timed(self, text: str, change_after: int) -> tuple[list, list]:
         """Mots réguliers de 0,3 s, avec un changement de voix après N mots."""

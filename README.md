@@ -474,6 +474,8 @@ parlent est coupé au changement de voix, au lieu d'être attribué en bloc à l
 plus bavarde. Un mot tombé entre deux tours de parole prend l'intervenant de
 son voisin, et un mot isolé au milieu d'une phrase est rendu à celui qui parle.
 Un changement de voix à quelques mots d'une limite de phrase est recalé dessus.
+Pour choisir l'intervenant, c'est la fin du mot qui compte : Whisper fait souvent
+commencer le premier mot d'une prise de parole trop tôt, pendant le silence qui précède.
 Les horodatages par mot rendent la transcription un peu plus lente.
 
 La diarisation refuse de passer sur le processeur sans accord : c'est lent et cela

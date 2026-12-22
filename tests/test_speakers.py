@@ -103,8 +103,12 @@ class GroupVoicesTests(unittest.TestCase):
 
 class OverlapTests(unittest.TestCase):
     def test_longest_turn_wins(self):
-        self.assertEqual(speakers.without_overlaps([(0, 10, 1), (4, 5, 2), (9, 20, 2)]),
-                         [(0, 9, 1), (9, 20, 2)])
+        self.assertEqual(speakers.without_overlaps([(0, 10, 1), (4, 5, 2)]), [(0, 10, 1)])
+        self.assertEqual(speakers.without_overlaps([(0, 10, 1), (7, 20, 2)]), [(0, 7, 1), (7, 20, 2)])
+
+    def test_short_handover_is_shared(self):
+        self.assertEqual(speakers.without_overlaps([(0, 10, 1), (9, 12, 2)]), [(0, 9.5, 1), (9.5, 12, 2)])
+        self.assertEqual(speakers.without_overlaps([(0, 2, 1), (1, 12, 2)]), [(0, 1.5, 1), (1.5, 12, 2)])
 
     def test_silence_is_kept_between_turns(self):
         self.assertEqual(speakers.without_overlaps([(0, 2, 1), (3, 4, 1)]), [(0, 2, 1), (3, 4, 1)])
