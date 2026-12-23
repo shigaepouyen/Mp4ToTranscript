@@ -1,7 +1,7 @@
 """Relocate the SwiftUI app and check it is self-contained, signed and transcribes offline.
 
 Requires the selected Whisper model to already exist in the local model cache.
-Counterpart of test_standalone.py (Qt app) for the bundle built by build_swiftui_app.py.
+Checks the bundle built by build_swiftui_app.py.
 """
 import argparse
 import json

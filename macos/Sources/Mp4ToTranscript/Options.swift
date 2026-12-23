@@ -94,7 +94,7 @@ struct JobOptions {
     /// See `SpeakerCount`.
     var speakers: Int
 
-    /// OpenAI only applies to the « Compte rendu » profile, as in the Qt app.
+    /// OpenAI only applies to the « Compte rendu » profile.
     var sendsToOpenAI: Bool { cloud && profile == .meetingPlus }
 
     static func current() -> JobOptions {
