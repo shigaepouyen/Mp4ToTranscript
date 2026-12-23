@@ -149,7 +149,8 @@ reste disponible dans la CLI.
 Le cache local de transcription se trouve dans `~/Library/Caches/Mp4ToTranscript`
 (modifiable avec `MP4_TRANSCRIPT_CACHE_DIR`). Changer le format, le profil ou les
 timestamps réutilise ce cache. Changer le contenu audio, la langue, le modèle ou
-le contexte recalcule la transcription. Ce cache contient du texte et peut être
+le contexte recalcule la transcription. La version 0.9 la recalcule aussi une
+fois par fichier, pour rétablir la ponctuation. Ce cache contient du texte et peut être
 supprimé à tout moment lorsque l’app est arrêtée.
 
 OpenAI est désactivé au lancement. L’option d’enrichissement, dans Réglages,
@@ -568,6 +569,15 @@ env -u MallocStackLogging -u MallocStackLoggingNoCompact python3 Mp4ToTranscript
   --langue fr \
   --overwrite
 ```
+
+### Ponctuation Manquante
+
+Whisper ecrit parfois des passages entiers sans ponctuation. En francais et en
+anglais, chaque passage de 20 mots ou plus sans aucun signe est relu avec le meme
+audio, et les signes probables sont ajoutes (virgules, points, `?`, `!`). Aucun mot
+n'est ajoute, retire ni remplace ; seule une majuscule peut etre mise apres un point.
+Les passages deja ponctues ne changent pas. Une virgule peut rester la ou un point
+etait attendu.
 
 ### Sortie Repetitive
 
