@@ -80,11 +80,18 @@ Dans la barre d’outils, le menu **Sans voix** indique combien de personnes par
 Il faut le régler **avant** de déposer le fichier, car la transcription démarre aussitôt.
 Le nombre exact donne le résultat le plus fiable ; « Nombre de personnes inconnu »
 peut réunir ou couper des voix. Le choix est mémorisé : le vérifier à chaque
-enregistrement.
+enregistrement. Compter les personnes qui **parlent**, pas celles qui sont présentes.
+
+Avec un nombre trop grand, une même personne est coupée en plusieurs voix. L’app prévient
+quand deux voix se ressemblent beaucoup et propose de relancer avec moins de voix, sans
+retranscrire. C’est un indice, pas une certitude : elle peut manquer un cas, ou se
+tromper quand des personnes parlent en même temps.
 
 Une fois le fichier créé, **Nommer les intervenants…** remplace « Intervenant 1 » par
-un nom, avec un extrait pour reconnaître chaque voix. Les noms restent modifiables. Un
-fichier retouché à la main n’est jamais écrasé : la version nommée est créée à côté.
+un nom, avec un extrait pour reconnaître chaque voix. Les noms restent modifiables.
+Donner le même nom à deux voix réunit leurs lignes ; le résumé d’un compte rendu, lui,
+n’est pas refait. Un fichier retouché à la main n’est jamais écrasé : la version nommée
+est créée à côté.
 
 Tout se passe sur le Mac, sans compte ni token Hugging Face. Le moteur
 ([sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)) et ses modèles, environ 80 Mo,
@@ -467,6 +474,8 @@ parlent est coupé au changement de voix, au lieu d'être attribué en bloc à l
 plus bavarde. Un mot tombé entre deux tours de parole prend l'intervenant de
 son voisin, et un mot isolé au milieu d'une phrase est rendu à celui qui parle.
 Un changement de voix à quelques mots d'une limite de phrase est recalé dessus.
+Pour choisir l'intervenant, c'est la fin du mot qui compte : Whisper fait souvent
+commencer le premier mot d'une prise de parole trop tôt, pendant le silence qui précède.
 Les horodatages par mot rendent la transcription un peu plus lente.
 
 La diarisation refuse de passer sur le processeur sans accord : c'est lent et cela

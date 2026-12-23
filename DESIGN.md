@@ -21,6 +21,8 @@ The number of speakers sits in the toolbar with the profile and language, becaus
 belongs to each recording and a drop starts at once. Its current value is always
 readable there. Naming voices comes after the result, in a sheet with one field and
 one excerpt per voice; it edits the exported file and never overwrites manual changes.
+Two voices that sound alike are reported on the result card as a question, never merged
+silently: the user knows who was speaking. The hint goes away once those voices are named.
 
 Long transcripts open in a separate resizable reader with zoom and full-screen
 controls. Processing shows five numbered stages, elapsed time, and a persistent

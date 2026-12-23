@@ -6,6 +6,8 @@ struct EntryActions {
     var preview: (URL) -> Void
     var nameSpeakers: (HistoryEntry) -> Void
     var retranscribe: (HistoryEntry) -> Void
+    /// Same as `retranscribe`, with another number of people.
+    var recount: (HistoryEntry, Int) -> Void
     var remove: (Set<HistoryEntry.ID>) -> Void
 
     func open(_ url: URL) { NSWorkspace.shared.open(url) }
@@ -52,6 +54,22 @@ struct ResultCard: View {
                 if entry.canNameSpeakers {
                     Button("Nommer les intervenants…", systemImage: "person.2") { actions.nameSpeakers(entry) }
                         .help("Remplacer « Intervenant 1 » par un nom dans le fichier")
+                }
+                if let doubt = entry.speakerDoubt {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Label(doubt.message, systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        // With one person left there is nothing to separate: naming is enough.
+                        if doubt.suggestedCount > 1 {
+                            Button("Relancer avec \(doubt.suggestedCount) voix", systemImage: "arrow.clockwise") {
+                                actions.recount(entry, doubt.suggestedCount)
+                            }
+                            .help("Créer un nouveau fichier. Le texte est réutilisé : seules les voix sont analysées.")
+                            .disabled(busy)
+                        }
+                    }
+                    .font(.callout)
                 }
                 ForEach(outputs.dropFirst(), id: \.self) { other in
                     HStack(spacing: 6) {
@@ -214,6 +232,10 @@ struct HistoryRow: View {
 
 extension HistoryEntry {
     var canNameSpeakers: Bool { state == .done && speakerRecord != nil && speakers?.isEmpty == false }
+
+    var speakerDoubt: SpeakerDoubt? {
+        canNameSpeakers ? SpeakerDoubt(speakers: speakers ?? [], similar: similarSpeakers ?? []) : nil
+    }
 
     /// « 1:31 · Texte nettoyé », the duration when known.
     var details: String {

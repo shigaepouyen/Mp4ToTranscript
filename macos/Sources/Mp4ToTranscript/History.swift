@@ -46,6 +46,8 @@ struct HistoryEntry: Codable, Identifiable, Hashable {
     /// Absent from entries saved before the separation of voices.
     var speakerCount: Int?
     var speakers: [Speaker]?
+    /// Labels of voices so close that they may be one person, see `SpeakerDoubt`.
+    var similarSpeakers: [[String]]?
     /// Worker file used to write the names, see `SpeakerRenamer`.
     var speakerRecord: String?
 

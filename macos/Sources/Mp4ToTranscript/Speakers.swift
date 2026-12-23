@@ -47,6 +47,31 @@ struct Speaker: Codable, Hashable, Identifiable {
     }
 }
 
+/// Voices the engine finds too close to be sure they are different people: the number
+/// of people was probably too high.
+struct SpeakerDoubt: Equatable {
+    /// « Intervenant 1 et Intervenant 3 ».
+    let voices: [String]
+    /// Number of people if each group is a single person.
+    let suggestedCount: Int
+
+    /// Nil when there is no doubt, or once every voice in doubt has a name: the question is settled.
+    init?(speakers: [Speaker], similar: [[String]]) {
+        let unnamed = Set(speakers.filter { $0.name == nil }.map(\.label))
+        let groups = similar.filter { !unnamed.isDisjoint(with: $0) }
+        guard !groups.isEmpty else { return nil }
+        voices = groups.map { group in
+            group.dropLast().joined(separator: ", ") + " et " + (group.last ?? "")
+        }
+        suggestedCount = speakers.count - groups.reduce(0) { $0 + $1.count - 1 }
+    }
+
+    var message: String {
+        voices.map { "\($0) se ressemblent beaucoup : c’est peut-être la même personne." }
+            .joined(separator: "\n")
+    }
+}
+
 /// Runs the worker once to write the names into the exported files.
 enum SpeakerRenamer {
     struct Failure: LocalizedError {
@@ -104,9 +129,14 @@ struct SpeakerNamesSheet: View {
         VStack(alignment: .leading, spacing: 16) {
             VStack(alignment: .leading, spacing: 4) {
                 Text("Nommer les intervenants").font(.headline)
-                Text("Un champ vide garde le numéro. Donnez le même nom à deux voix si c’est la même personne.")
+                Text("Un champ vide garde le numéro. Donnez le même nom à deux voix si c’est la même personne : leurs lignes seront réunies.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let doubt = entry.speakerDoubt {
+                Label(doubt.message, systemImage: "exclamationmark.triangle")
+                    .font(.callout)
                     .fixedSize(horizontal: false, vertical: true)
             }
             ScrollView {

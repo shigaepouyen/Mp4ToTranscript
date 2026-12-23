@@ -276,6 +276,7 @@ final class TranscriptionEngine {
                 let speakers = (event["speakers"] as? [[String: Any]] ?? []).compactMap(Speaker.init(event:))
                 HistoryStore.shared.update(entryID) { entry in
                     entry.speakers = speakers
+                    entry.similarSpeakers = event["similar"] as? [[String]]
                     entry.speakerRecord = record
                 }
             }

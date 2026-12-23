@@ -58,6 +58,27 @@ class GroupVoicesTests(unittest.TestCase):
         self.assertEqual(len(set(speakers.group_voices([4.0] * 18, vectors, 2))), 2)
         self.assertEqual(len(set(speakers.group_voices([4.0] * 18, vectors, 4))), 4)
 
+    def test_a_voice_too_many_is_reported(self):
+        truth, vectors = self.voices(12, 8)
+        durations = [4.0] * 20
+        for count in (3, 4):
+            found = speakers.group_voices(durations, vectors, count)
+            self.assertEqual(len(set(found)), count)
+            groups = speakers.similar_voices(durations, vectors, found)
+            # Réunir les voix signalées redonne les deux personnes de départ.
+            merged = {voice: group[0] for group in groups for voice in group}
+            self.same_groups([merged.get(voice, voice) for voice in found], truth)
+
+    def test_different_people_are_not_reported(self):
+        for sizes in ((12, 8), (6, 6, 6, 6)):
+            truth, vectors = self.voices(*sizes)
+            self.assertEqual(speakers.similar_voices([4.0] * sum(sizes), vectors, truth), [])
+
+    def test_scraps_are_never_reported(self):
+        _, vectors = self.voices(3)
+        self.assertEqual(speakers.similar_voices([4.0, 0.5, 0.5], vectors, [0, 1, 1]), [])
+        self.assertEqual(speakers.similar_voices([0.5] * 3, vectors, [0, 1, 1]), [])
+
     def test_few_or_short_turns(self):
         _, vectors = self.voices(1)
         self.assertEqual(speakers.group_voices([0.4], vectors, speakers.AUTOMATIC), [0])
@@ -82,8 +103,12 @@ class GroupVoicesTests(unittest.TestCase):
 
 class OverlapTests(unittest.TestCase):
     def test_longest_turn_wins(self):
-        self.assertEqual(speakers.without_overlaps([(0, 10, 1), (4, 5, 2), (9, 20, 2)]),
-                         [(0, 9, 1), (9, 20, 2)])
+        self.assertEqual(speakers.without_overlaps([(0, 10, 1), (4, 5, 2)]), [(0, 10, 1)])
+        self.assertEqual(speakers.without_overlaps([(0, 10, 1), (7, 20, 2)]), [(0, 7, 1), (7, 20, 2)])
+
+    def test_short_handover_is_shared(self):
+        self.assertEqual(speakers.without_overlaps([(0, 10, 1), (9, 12, 2)]), [(0, 9.5, 1), (9.5, 12, 2)])
+        self.assertEqual(speakers.without_overlaps([(0, 2, 1), (1, 12, 2)]), [(0, 1.5, 1), (1.5, 12, 2)])
 
     def test_silence_is_kept_between_turns(self):
         self.assertEqual(speakers.without_overlaps([(0, 2, 1), (3, 4, 1)]), [(0, 2, 1), (3, 4, 1)])
@@ -102,7 +127,7 @@ class SpeakerWorkerTests(unittest.TestCase):
             patcher = mock.patch.object(target, name, return_value=value)
             patcher.start()
             self.addCleanup(patcher.stop)
-        for target, name, value in ((worker.cli, "run_whisper", WHISPER), (speakers, "detect_voices", TURNS)):
+        for target, name, value in ((worker.cli, "run_whisper", WHISPER), (speakers, "detect_voices", {"segments": TURNS, "similar": []})):
             patcher = mock.patch.object(target, name, return_value=value)
             setattr(self, name, patcher.start())
             self.addCleanup(patcher.stop)
@@ -141,7 +166,7 @@ class SpeakerWorkerTests(unittest.TestCase):
         self.assertEqual(self.run_whisper.call_count, 1)
 
     def test_no_voice_found_still_produces_the_text(self):
-        self.detect_voices.return_value = []
+        self.detect_voices.return_value = {"segments": [], "similar": []}
         done = self.run_worker(speakers=-1)
         self.assertEqual(list(done), ["outputs"])
         self.assertIn("planning", Path(done["outputs"][0]).read_text())
@@ -168,6 +193,60 @@ class SpeakerWorkerTests(unittest.TestCase):
         worker.rename(record, paths, {})
         self.assertIn("Intervenant 1: Le planning", Path(paths[0]).read_text())
         self.assertEqual(len(list(Path(paths[0]).parent.iterdir())), 2)
+
+    def test_similar_voices_are_passed_on_and_cached(self):
+        pair = ["Intervenant 1", "Intervenant 2"]
+        # L'intervenant 3 n'a aucun mot dans le texte : il n'est pas mentionné.
+        self.detect_voices.return_value = {"segments": TURNS, "similar": [[*pair, "Intervenant 3"], ["Intervenant 2", "Intervenant 3"]]}
+        for _ in range(2):
+            self.assertEqual(self.run_worker(speakers=3)["similar"], [pair])
+        self.assertEqual(self.detect_voices.call_count, 1)
+
+    def test_same_name_joins_the_lines_in_every_output(self):
+        # Une phrase coupée entre les voix 1 et 3, puis une réponse de la voix 2.
+        self.run_whisper.return_value = {"language": "fr", "segments": [
+            spoken("On va donc reprendre le planning ensemble lundi matin.", 0), spoken("Merci beaucoup pour ce travail.", 10)]}
+        self.detect_voices.return_value = {"segments": [
+            {"start": 0, "end": 5, "speaker": "Intervenant 1"}, {"start": 5, "end": 9, "speaker": "Intervenant 3"},
+            {"start": 9, "end": 16, "speaker": "Intervenant 2"}], "similar": []}
+        for mode in ("raw", "clean", "meeting", "meeting-plus"):
+            for timestamps in (False, True):
+                with self.subTest(mode=mode, timestamps=timestamps):
+                    done = self.run_worker(speakers=3, format="both", mode=mode, timestamps=timestamps)
+                    original = [Path(path).read_text() for path in done["outputs"]]
+                    self.assertTrue(all("Intervenant 3: " in text for text in original))
+                    record = Path(done["record"])
+                    names = {"Intervenant 1": "Alice", "Intervenant 2": "Bob", "Intervenant 3": "alice"}
+                    self.assertEqual(worker.rename(record, done["outputs"], names), done["outputs"])
+                    for path in done["outputs"]:
+                        text = Path(path).read_text()
+                        self.assertIn("Alice: On va donc reprendre le planning ensemble lundi matin.", text)
+                        self.assertEqual(text.count("Alice: "), 1)
+                        self.assertNotIn("alice", text)
+                        self.assertNotIn("Intervenant ", text)
+                        if "Intervenants detectes" in text:
+                            self.assertIn("Intervenants detectes: Alice, Bob\n", text)
+                        self.assertLessEqual(text.count("- Alice\n"), 1)
+                    # Des noms différents : les deux voix redeviennent distinctes, dans le même fichier.
+                    worker.rename(record, done["outputs"], {})
+                    self.assertEqual([Path(path).read_text() for path in done["outputs"]], original)
+
+    def test_a_voice_can_be_named_after_the_number_of_another(self):
+        self.detect_voices.return_value = {"segments": [
+            {"start": 0, "end": 4, "speaker": "Intervenant 1"}, {"start": 4, "end": 16, "speaker": "Intervenant 2"}], "similar": []}
+        done = self.run_worker(speakers=2)
+        worker.rename(Path(done["record"]), done["outputs"], {"Intervenant 2": "Intervenant 1"})
+        text = Path(done["outputs"][0]).read_text()
+        self.assertIn("Intervenant 1: Le planning est prêt pour demain matin. Merci beaucoup", text)
+        self.assertNotIn("Intervenant 2", text)
+
+    def test_records_of_the_previous_version_can_still_be_named(self):
+        done = self.run_worker(speakers=2)
+        record = Path(done["record"])
+        saved = json.loads(record.read_text())
+        record.write_text(json.dumps({"texts": saved["texts"], "names": {}}))
+        self.assertEqual(worker.rename(record, done["outputs"], {"Intervenant 1": "Al", "Intervenant 2": "Al"}), done["outputs"])
+        self.assertIn("Al: Merci", Path(done["outputs"][0]).read_text())
 
     def test_a_file_edited_by_hand_is_never_overwritten(self):
         done = self.run_worker(speakers=2)

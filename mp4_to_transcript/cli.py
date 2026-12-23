@@ -68,9 +68,16 @@ DISFLUENCY_RE = re.compile(
 WORD_REPETITION_RE = re.compile(r"\b(\w{3,})\s+\1\b", re.IGNORECASE)
 SPACE_BEFORE_PUNCTUATION_RE = re.compile(r"\s+([,;:.!?])")
 MISSING_SPACE_AFTER_PUNCTUATION_RE = re.compile(r"([,;:.!?])(?=[^\s,;:.!?])")
+# Whisper « transcrit » parfois un silence par des suites de points.
+DOT_RUN_RE = re.compile(r"(?:[.…]\s*){4,}")
 SPEAKER_TOKEN_RE = re.compile(r"(?i)^(speaker|spk|intervenant)[ _-]?0*(\d+)$")
 DIARIZATION_SAMPLE_RATE = 16000
 MAX_SPEAKER_GAP_SECONDS = 1.0
+# Whisper colle les mots les uns aux autres : le premier mot d'une prise de parole
+# « commence » dès la fin du mot précédent, silence compris. Seule sa fin est fiable,
+# à une légère avance près. Valeurs mesurées sur des dialogues à l'horaire connu.
+WORD_TAIL_SECONDS = 0.2
+WORD_LEAD_SECONDS = 0.05
 MAX_ISOLATED_WORDS = 2
 MAX_ISOLATED_SECONDS = 1.0
 MAX_ISOLATED_PAUSE_SECONDS = 0.3
@@ -292,7 +299,8 @@ def extract_segments(result: dict[str, Any]) -> list[dict[str, Any]]:
     segments: list[dict[str, Any]] = []
     for raw_segment in result.get("segments") or []:
         text = normalize_transcript_text(str(raw_segment.get("text", "")))
-        if not text:
+        text = DOT_RUN_RE.sub("... ", text).strip()
+        if not text.strip(".… "):
             continue
 
         segments.append(
@@ -522,7 +530,14 @@ def resolve_word_speakers(
     speaker_spans: Sequence[dict[str, Any]],
     fallback_speaker: str | None,
 ) -> list[str | None]:
-    speakers = [find_dominant_speaker(word["start"], word["end"], speaker_spans) for word in words]
+    speakers = [
+        find_dominant_speaker(
+            max(word["start"], word["end"] - WORD_TAIL_SECONDS) + WORD_LEAD_SECONDS,
+            word["end"] + WORD_LEAD_SECONDS,
+            speaker_spans,
+        )
+        for word in words
+    ]
 
     # Un mot tombé entre deux tours de parole prend le locuteur de son voisin,
     # pour éviter qu'une imprécision d'horodatage ne crée un faux changement.
