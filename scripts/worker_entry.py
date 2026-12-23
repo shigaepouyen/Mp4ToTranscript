@@ -1,4 +1,4 @@
-"""PyInstaller entry point for the SwiftUI app's helper: the JSON-line worker only, no Qt."""
+"""PyInstaller entry point for the SwiftUI app's helper: the JSON-line worker only."""
 import multiprocessing
 
 if __name__ == "__main__":

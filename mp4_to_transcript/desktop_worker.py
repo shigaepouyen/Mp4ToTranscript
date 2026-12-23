@@ -1,4 +1,4 @@
-"""JSON-line worker for the desktop app. No Qt dependency; CLI stays unchanged."""
+"""JSON-line worker for the SwiftUI app; the CLI does not use it."""
 from __future__ import annotations
 
 import contextlib

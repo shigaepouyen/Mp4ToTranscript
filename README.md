@@ -10,71 +10,26 @@ Il peut traiter un fichier unique ou un dossier complet, ajouter des timestamps,
 
 ## Application Mac
 
-Une interface locale est disponible en complément de la commande existante :
+L’app SwiftUI (macOS 26, Apple Silicon) transcrit par glisser-déposer. Pour la
+construire et l’installer dans Applications (FFmpeg doit être installé sur le Mac de
+construction) :
 
 ```bash
 python3 -m venv .venv
-.venv/bin/python -m pip install -e ".[desktop]"
-.venv/bin/python -m mp4_to_transcript.desktop
-```
-
-Pour créer l’application autonome utilisable par double-clic ou depuis le Dock
-(FFmpeg doit être installé sur le Mac de construction) :
-
-```bash
-.venv/bin/python -m pip install -e ".[desktop,build]"
-.venv/bin/python scripts/build_mac_app.py
-open dist/Mp4ToTranscript.app
-```
-
-**Où est l’application ?** Le script crée `Mp4ToTranscript.app` dans le dossier
-`dist` du projet. Dans le Finder, ouvrir ce dossier puis double-cliquer sur
-`Mp4ToTranscript.app`. Il n’est pas nécessaire de relancer les commandes
-d’installation à chaque utilisation.
-
-Pour un accès quotidien, déplacer `Mp4ToTranscript.app` dans Applications puis
-la glisser dans le Dock. Depuis la version 0.5, le `.app` embarque Python, Qt,
-MLX/Whisper, FFmpeg et FFprobe : il peut être déplacé sans le projet ni `.venv`.
-L’ensemble du `.app` doit rester intact. Les modèles téléchargés et le cache de
-transcription sont conservés séparément sur le Mac et réutilisés après déplacement.
-
-Le glisser-déposer est pris en charge **dans la fenêtre et sur l’icône du Dock**,
-même si l’app est fermée. La transcription démarre aussitôt, avec le profil, la
-langue et les réglages affichés. Si l’enrichissement OpenAI est activé, l’app
-demande d’abord confirmation avant d’envoyer le texte. « Ouvrir avec » dans le Finder
-fonctionne également. L’app ne remplace pas votre lecteur multimédia par défaut.
-L’application dispose d’une icône dans le Finder et le Dock. Après mise à jour,
-relancer l’application pour voir la nouvelle icône. Sa source vectorielle est
-dans `mp4_to_transcript/assets/app-icon.svg` ; `scripts/build_icon.py` régénère
-les fichiers PNG et ICNS.
-
-L’app cible Apple Silicon. Elle contient une signature locale de construction,
-mais pas une signature Developer ID ni une notarisation Apple pour une diffusion
-publique. Les modèles ne sont pas inclus : un modèle absent nécessite un premier
-téléchargement. La séparation des voix est disponible dans l’app SwiftUI (ci-dessous)
-et dans la CLI, pas dans cette interface Qt.
-
-La version Qt est fixée à 6.8.3, validée avec une vraie fenêtre macOS. Le journal
-du lanceur se trouve dans `~/Library/Logs/Mp4ToTranscript/launch.log`.
-Le build autonome utilise PyInstaller et conserve la réception des fichiers
-envoyés par macOS. Pour les développeurs, `scripts/build_mac_app.py --linked`
-produit encore un petit lanceur lié au Python du projet ; **cette variante seule**
-nécessite de conserver `.venv` et le projet à leur emplacement. Elle utilise
-`xcrun clang` et un Python macOS de type framework.
-
-Si le Finder conserve une ancienne icône après reconstruction, quitter puis
-relancer l’app. Si nécessaire, retirer uniquement son raccourci du Dock et y
-glisser la nouvelle copie du `.app`.
-
-### App SwiftUI et séparation des voix
-
-L’app SwiftUI (macOS 26) remplace l’app Qt. Pour la construire et l’installer dans
-Applications :
-
-```bash
 .venv/bin/python -m pip install -e ".[build]"
 .venv/bin/python scripts/build_swiftui_app.py --release --install Mp4ToTranscript.app
 ```
+
+L’app embarque Python, MLX/Whisper, FFmpeg et FFprobe : elle fonctionne sans le projet
+ni `.venv`. Les modèles Whisper ne sont pas inclus : un modèle absent nécessite un
+premier téléchargement. Ils sont conservés séparément sur le Mac, comme le cache de
+transcription. L’app porte une signature locale, sans notarisation Apple.
+
+Le glisser-déposer est pris en charge **dans la fenêtre et sur l’icône du Dock**, même
+si l’app est fermée. « Ouvrir avec » dans le Finder fonctionne aussi. L’app ne remplace
+pas votre lecteur multimédia par défaut.
+
+### Séparation des voix
 
 Dans la barre d’outils, le menu **Sans voix** indique combien de personnes parlent.
 Il faut le régler **avant** de déposer le fichier, car la transcription démarre aussitôt.
@@ -106,16 +61,15 @@ le texte. Les textes et les noms donnés sont gardés en clair dans
 
 ### Utilisation
 
-1. Choisir Texte nettoyé, Transcription brute ou Compte rendu, et la langue.
-2. Déposer des fichiers ou dossiers **dans la fenêtre**, ou utiliser les boutons
-   Ajouter : la transcription démarre aussitôt. Les sous-dossiers sont inclus et
-   les doublons ignorés. Le bouton Transcrire relance les fichiers restés en attente.
-3. Sélectionner un résultat pour le prévisualiser, le copier ou l’afficher dans le Finder.
+1. Dans la barre d’outils, choisir le profil, la langue et le nombre de voix.
+2. Déposer **un** fichier audio ou vidéo dans la fenêtre, ou cliquer sur « Choisir un
+   fichier… » : la transcription démarre aussitôt.
+3. Ouvrir le résultat, l’afficher dans le Finder ou le lire avec Coup d’œil.
 
-**Lire en grand** ouvre le transcript complet dans une fenêtre indépendante,
-redimensionnable, avec plein écran, zoom et copie. Échap quitte le plein écran.
+L’app traite un fichier à la fois. Pour un dossier complet, utiliser la
+[ligne de commande](#dossier-complet).
 
-Une description s’affiche sous le profil sélectionné :
+Trois profils :
 
 - **Texte nettoyé** : conserve le contenu, réduit certaines hésitations et
   répétitions, harmonise la ponctuation ; ne résume pas.
@@ -135,16 +89,13 @@ local à Whisper et indique « aucun téléchargement du modèle ». Si ces fich
 manquent, elle annonce le téléchargement. Charger un modèle **en mémoire** n’est
 pas le télécharger. Une transcription déjà en cache évite même ce chargement.
 
-Les réglages (langue, format, modèle, timestamps, contexte et destination) sont
-mémorisés. Les fichiers sont traités successivement dans un processus séparé.
-Arrêter la file annule le traitement courant et conserve les suivants en attente.
-« Remettre en attente » permet de réessayer ou de créer un autre rendu.
-La file elle-même est conservée uniquement pendant la session.
+Les réglages (langue, format, modèle, repères de temps, contexte et destination) sont
+mémorisés. **Arrêter** annule le traitement en cours. L’historique garde les fichiers
+traités et permet de les retranscrire.
 
 Les exports ne remplacent jamais un fichier existant : un suffixe numérique est
 ajouté en cas de collision. Par défaut, ils sont dans `transcripts`, à côté de
-chaque source. Un dossier ajouté produit des exports individuels ; le regroupement
-reste disponible dans la CLI.
+chaque source.
 
 Le cache local de transcription se trouve dans `~/Library/Caches/Mp4ToTranscript`
 (modifiable avec `MP4_TRANSCRIPT_CACHE_DIR`). Changer le format, le profil ou les
@@ -153,9 +104,9 @@ le contexte recalcule la transcription. La version 0.9 la recalcule aussi une
 fois par fichier, pour rétablir la ponctuation. Ce cache contient du texte et peut être
 supprimé à tout moment lorsque l’app est arrêtée.
 
-OpenAI est désactivé au lancement. L’option d’enrichissement, dans Réglages,
-envoie **le texte** à OpenAI et utilise une clé saisie pour la session ou
-`OPENAI_API_KEY`. La clé n’est pas enregistrée. Sans cette option, le compte rendu
+OpenAI est désactivé par défaut. L’option d’enrichissement, dans Réglages, ne concerne
+que le profil Compte rendu : elle envoie **le texte** à OpenAI, après confirmation. La
+clé est enregistrée dans le Trousseau du Mac. Sans cette option, le compte rendu
 est structuré par les règles locales existantes, pas par un modèle de synthèse.
 Le moteur existant revient au rendu local si OpenAI échoue ; le mode de génération
 est indiqué dans le compte rendu. Le premier usage d’un modèle absent du Mac
@@ -164,28 +115,19 @@ nécessite son téléchargement depuis Hugging Face.
 ### Validation
 
 ```bash
-QT_QPA_PLATFORM=offscreen python3 -m unittest discover -s tests -v
+python3 -m unittest discover -s tests -v
 ```
 
-Test macOS de l’ouverture via le Dock/Finder (app isolée, fichiers de test,
-fenêtre refermée automatiquement) :
+Pour vérifier l’app construite :
 
 ```bash
-.venv/bin/python scripts/test_mac_open.py
+.venv/bin/python scripts/test_swiftui_app.py build/swiftui/Mp4ToTranscript.app /chemin/vers/test.wav
 ```
 
-Pour vérifier la version autonome construite :
-
-```bash
-.venv/bin/python scripts/test_mac_open.py --app dist/Mp4ToTranscript.app
-.venv/bin/python scripts/test_standalone.py dist/Mp4ToTranscript.app /chemin/vers/test.wav
-```
-
-Le second test déplace une copie de l’app dans un dossier temporaire, contrôle
-ses dépendances natives, ouvre la fenêtre et effectue une transcription avec
-un cache de transcription vide et les téléchargements désactivés. Le modèle
-`mlx-community/whisper-large-v3-turbo` doit déjà être présent sur le Mac
-(ou préciser `--model`). Aucun appel OpenAI n’est effectué.
+Ce test déplace une copie de l’app dans un dossier temporaire, contrôle sa signature et
+ses dépendances natives, puis transcrit le fichier sans réseau. Le modèle
+`mlx-community/whisper-large-v3-mlx` doit déjà être présent sur le Mac (ou préciser
+`--model`). Aucun appel OpenAI n’est effectué.
 
 ## Prerequis
 

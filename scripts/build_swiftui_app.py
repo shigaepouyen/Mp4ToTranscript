@@ -6,8 +6,8 @@ Ad hoc signature by default (`--identity -`). With a Developer ID later, pass
 A copy left inside iCloud Drive (~/Documents) gets Finder attributes back and fails
 `codesign --verify --strict`; `--install` copies the signed app to /Applications instead.
 
-`--release` builds the shareable app: final name and bundle identifier (it replaces the
-Qt app of the same name), plus a versioned .zip to send to colleagues.
+`--release` builds the shareable app: final name and bundle identifier, plus a versioned
+.zip to send to colleagues.
 """
 import argparse
 import os
@@ -153,7 +153,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--destination", type=Path, default=ROOT / "build/swiftui")
     parser.add_argument("--work", type=Path, default=ROOT / "build/swiftui")
-    # Distinct identifier while the Qt app (same name) stays installed alongside.
+    # Distinct identifier so a test build can sit next to the installed app.
     parser.add_argument("--bundle-id", default="io.github.shigaepouyen.mp4totranscript.swiftui")
     parser.add_argument("--version", default=VERSION, help="Default: pyproject.toml")
     parser.add_argument("--release", action="store_true",

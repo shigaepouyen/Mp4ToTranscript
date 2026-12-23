@@ -1,6 +1,6 @@
 # Desktop interface
 
-French desktop utility. One window, drop area, saved profiles, queue, plain-text
+French desktop utility. One window, drop area, saved profiles, history, plain-text
 preview, single primary action. Controls use the native macOS style: no custom
 palette or stylesheet, so dark mode, the accent colour and Increase Contrast
 follow the system. The only styled element is the drop area, drawn from the
@@ -14,7 +14,7 @@ selected. The OpenAI key field is disabled unless enrichment is on.
 
 States use text: waiting, processing stage, completed, error, cancelled. The
 progress indicator is indeterminate while Whisper runs; no invented percentage.
-Advanced settings use a compact dedicated dialog to preserve queue and preview
+Advanced settings use a compact dedicated dialog to preserve preview
 space on small Mac screens. No decorative animation.
 
 The number of speakers sits in the toolbar with the profile and language, because it
@@ -28,4 +28,5 @@ Long transcripts open in a separate resizable reader with zoom and full-screen
 controls. Processing shows five numbered stages, elapsed time, and a persistent
 model-cache status. Never imply a download when local model files are reused.
 
-The planned native redesign (SwiftUI) is described in `docs/audit/audit-ux-ui.md`.
+The app is written in SwiftUI (`macos/`). The audit behind the move away from Qt is in
+`docs/audit/audit-ux-ui.md`; the Qt version was removed in December 2026.
