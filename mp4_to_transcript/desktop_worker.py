@@ -10,7 +10,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from . import cli, speakers
+from . import cli, punctuation, speakers
 
 CACHE_VERSION = 1
 
@@ -67,7 +67,8 @@ def content_key(source: Path, parameters: dict) -> str:
 
 def cache_key(source: Path, options: dict, words: bool = False) -> str:
     parameters = {"v": CACHE_VERSION, "model": options["model"],
-                  "language": options["language"], "prompt": options["prompt"]}
+                  "language": options["language"], "prompt": options["prompt"],
+                  "punctuation": punctuation.VERSION}
     # Added only when needed: transcripts cached by earlier versions stay valid.
     return content_key(source, {**parameters, "words": True} if words else parameters)
 

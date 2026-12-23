@@ -14,6 +14,8 @@ from pathlib import Path
 from shutil import which
 from typing import Any, Sequence
 
+from . import punctuation
+
 try:
     from rich.console import Console as RichConsole
     from rich.progress import BarColumn, Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
@@ -1897,7 +1899,8 @@ def run_whisper(
         hallucination_silence_threshold=hallucination_silence_threshold,
     )
     import mlx_whisper  # type: ignore
-    return mlx_whisper.transcribe(str(file_path), path_or_hf_repo=model, **options)  # type: ignore[no-any-return]
+    with punctuation.restored():
+        return mlx_whisper.transcribe(str(file_path), path_or_hf_repo=model, **options)  # type: ignore[no-any-return]
 
 
 def transcript_cache_path(file_path: Path, options: dict[str, Any]) -> Path:
@@ -2006,6 +2009,7 @@ def transcribe_source(
             "no_speech_threshold": no_speech_threshold,
             "word_timestamps": word_timestamps,
             "hallucination_silence_threshold": hallucination_silence_threshold,
+            "punctuation": punctuation.VERSION,
         },
     )
     result = read_cached_transcript(cache_file)
